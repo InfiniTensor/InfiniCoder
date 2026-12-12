@@ -1,6 +1,6 @@
 """Task-oriented selection over existing execution cores, without another agent loop."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -19,6 +19,7 @@ class SolvePolicy:
     context: str = "auto"
     planning: str = "auto"
     enhancements: bool = True
+    verify_analogies: bool = False
 
     def __post_init__(self):
         choices = dict(
@@ -32,6 +33,10 @@ class SolvePolicy:
                 raise ValueError("unsupported " + name)
         if type(self.enhancements) is not bool:
             raise ValueError("enhancements must be boolean")
+        if type(self.verify_analogies) is not bool:
+            raise ValueError("verify_analogies must be boolean")
+        if self.verify_analogies and (self.backend != "native" or not self.enhancements):
+            raise UnsupportedCore("source analogies require Native enhancements")
         if self.backend == "runtime" and (
             self.context == "task" or self.planning != "auto" or not self.enhancements
         ):
@@ -48,6 +53,7 @@ MODULES = {
     "implementation_worker": "Existing file/function implementation mode",
     "operator_compiler": "Restricted source-derived operator proposal",
     "public_feedback": "Caller-bound public checks available during coding",
+    "source_analogies": "Test local Python expression alternatives against public cases",
     "final_acceptance": "Independent caller-bound final acceptance",
     "performance": "Externally measured optimization (advanced explicit contract)",
     "fusion_expert": "Experimental linear/GELU expert",
@@ -57,13 +63,26 @@ MODULES = {
 }
 
 
-def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=(), budget=None):
+def inspect_task(
+    spec,
+    workspace,
+    *,
+    policy=None,
+    source_paths=(),
+    plan_paths=(),
+    budget=None,
+    implementation_paths=(),
+    public_check_script=None,
+    check_script=None,
+):
     """Pure selection: no model, tokenizer, checker, write, or task execution."""
     policy = policy or SolvePolicy()
     if not isinstance(policy, SolvePolicy):
         raise TypeError("SolvePolicy required")
     validate_task_spec(spec)
     budget = budget or CoreBudget(30, 600, 180)
+    watched = tuple(dict.fromkeys(implementation_paths))
+    source_paths = tuple(dict.fromkeys((*watched, *source_paths)))
     route = route_task(spec, workspace, policy.domain)
     if policy.backend == "native" and any(
         (
@@ -77,6 +96,8 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
     ):
         raise UnsupportedCore("Native cannot preserve these TaskSpec fields; select Runtime")
     scoped = bool(spec.allowed_paths)
+    if scoped and policy.verify_analogies:
+        raise UnsupportedCore("source analogies do not support scoped Native execution")
     if policy.backend == "native" and any(not p.endswith("/") for p in spec.allowed_paths):
         raise UnsupportedCore(
             "Native scopes require existing directory prefixes; exact-file contracts use Runtime"
@@ -101,6 +122,7 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
             else "cpu-auto"
         )
     selected = dict(
+        source_analogies=policy.verify_analogies,
         source_memory=policy.context != "off" if policy.backend == "runtime" else False,
         task_memory=policy.backend == "native" and policy.context == "task",
         domain_workflow=route.profile in ("operator", "framework")
@@ -163,6 +185,13 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
             delivered=None,
             outcome="not_run",
         )
+    if policy.verify_analogies:
+        from infinicoder.search.analogy_repair import validate_repair_inputs
+
+        try:
+            validate_repair_inputs(workspace, watched, public_check_script, check_script)
+        except (ValueError, OSError) as exc:
+            modules["source_analogies"].update(selected=False, reason=str(exc))
     text = spec.task.lower()
     operation = (
         "optimize"
@@ -259,10 +288,20 @@ def solve(
     watched = tuple(dict.fromkeys(implementation_paths))
     readable = tuple(dict.fromkeys((*watched, *source_paths)))
     report = inspect_task(
-        spec, workspace, policy=policy, source_paths=readable, plan_paths=plan_paths, budget=budget
+        spec,
+        workspace,
+        policy=policy,
+        source_paths=readable,
+        plan_paths=plan_paths,
+        budget=budget,
+        implementation_paths=watched,
+        public_check_script=public_check_script,
+        check_script=check_script,
     )
     report.update(version=__version__, model=model_config.model, context=asdict(model_profile))
     modules = report["modules"]
+    if policy.verify_analogies and not modules["source_analogies"]["selected"]:
+        raise UnsupportedCore(modules["source_analogies"]["reason"])
     started = time.monotonic()
     started_at = time.time()
     if policy.backend == "native":
@@ -309,6 +348,13 @@ def solve(
                 ),
             )
         request = create_cpu_request(spec, workspace, state_dir, **options)
+        if policy.verify_analogies:
+            from infinicoder.search.analogy_repair import AnalogyRepair
+
+            request = replace(
+                request,
+                analogy_repair=AnalogyRepair(watched[0], request.acceptance_adapter.probe_source),
+            )
         execution = getattr(request.execution_adapter, "execution", request.execution_adapter)
         runtime_path = execution.runtime
         report["execution_environment"] = dict(
@@ -330,6 +376,13 @@ def solve(
         _write_report(state_dir, report)
         try:
             outcome = run_native(request)
+            if policy.verify_analogies:
+                search = outcome.native_result.get("analogy_repair", {})
+                modules["source_analogies"].update(
+                    activated=bool(search.get("attempts")),
+                    delivered=search.get("status") == "delivered",
+                    outcome=search.get("status", "not_run"),
+                )
             report.update(
                 status="completed",
                 success=outcome.success,

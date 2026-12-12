@@ -34,3 +34,37 @@ infinicoder --workspace examples/workspace --spec examples/task.json \
 Native 使用文本动作协议，无需启用服务端工具调用解析器。它不发送 `tools` 或 `strict` JSON schema；工具调用响应和未完整结束的动作不会被执行。该版本的客户端适配经过协议与执行测试，未据此宣称完成了目标模型在真实 InfiniLM 推理后端上的能力评测。
 
 Native 需要 Linux、可用的 bubblewrap、任务 Python 环境与匹配的 tokenizer。无法建立隔离时不会退回宿主 shell。完整参数与示例见 [API](api.md)。
+
+### 用公开案例验证同文件中的相似写法
+
+在独占工作区修复一个已定位的 Python 文件时，可给 `infinicoder solve --backend native`
+增加 `--verify-analogies --implementation-path impl.py --public-check-script public.py`，
+另用 `--check-script final.py` 指定独立终验。Python 入口使用
+`SolvePolicy(backend="native", verify_analogies=True)`。该选项默认关闭，不能与
+`--baseline` 或目录权限范围合用。
+
+公开脚本由调用方提供。标准输出应为单个 JSON 对象，失败返回 1，全部通过返回 0。
+每个案例提供稳定的标识、输入、预期值和实测值。下面的示例包含一个通过的对照和一个失败案例。
+
+```json
+{
+  "status": "failed", "passed": 1, "failed": 1,
+  "passed_cases": [{"case_id": "flat", "input": [1], "expected": 1, "actual": 1}],
+  "witnesses": [{"case": "nested", "input": [[2]], "expected": 2, "actual": 0}]
+}
+```
+
+案例转为通过时，将其移入 `passed_cases` 并把 `case` 改成同值的 `case_id`。
+比较使用精确 JSON 值。近似数值检查应由脚本先转换成布尔判定。
+
+Native 先保存指定文件的初始内容，照常执行编码。编码结束后，若初始文件中存在
+可类比的切片拷贝或相同百分号格式串中同位置的属性访问，再检查模型当前的实现。
+公开检查已通过或结果不确定时保留模型实现。仅处理不超过 128,000 字节的文件，
+候选超过四个时放弃搜索。搜索最多使用剩余开发时间的四分之一，上限为 45 秒。
+
+若当前实现明确失败，Native 在当前工作区的只读覆盖层中复验初始文件和替代方案。
+只有初始版本有正反案例、所有检查的案例集合与预期不变、唯一候选全通过时才写回。
+替代方案基于初始文件，可能取代该文件内的其他模型改动。被替换的模型版本保存在
+运行目录的 `pre-repair-source.bin`。其他文件不变。公开脚本应覆盖需要保留的行为。
+独立终验仍是唯一成功依据，终验失败时保留工作区供审查。
+详见 `native-run.json` 的 `native_result.analogy_repair` 和最终验收记录。

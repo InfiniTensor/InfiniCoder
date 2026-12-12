@@ -5,9 +5,11 @@ from infinicoder._resources import package_file
 from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
+import json
 from pathlib import Path
 import stat
 import sys
+import tempfile
 import time
 
 from infinicoder.runtime.agent_execution import (
@@ -272,7 +274,27 @@ class CandidateScriptAcceptance(ScriptAcceptance):
                 )
                 yield PublicTaskContext(command, self.public_check.operation)
 
-    def _execute(self, deadline):
+    def probe_source(self, source, deadline):
+        """Check one read-only overlay without editing the caller's working tree."""
+        if self.feedback != "reports" or len(self.observed_paths) != 1:
+            raise UnsupportedCore("one observed file and isolated public reports required")
+        if self.public_script.samefile(self.script):
+            raise UnsupportedCore("public and independent scripts must be distinct")
+        from infinicoder.execution.workspace_tools import Workspace
+
+        path = self.observed_paths[0]
+        target = Workspace(self.workspace).path(path, write=True)
+        with tempfile.TemporaryDirectory(dir=self.state) as folder:
+            trial = Path(folder) / "trial.py"
+            trial.write_bytes(source)
+            overlay = (trial, "/workspace/" + target.relative_to(self.workspace).as_posix())
+            cutoff = min(deadline, time.monotonic() + self.public_timeout)
+            result = self._execute(cutoff, overlay=overlay)["process"]
+        if result["timed_out"] or result["truncated"]:
+            raise ValueError("incomplete public report")
+        return result["exit_code"], json.loads(result["output"])
+
+    def _execute(self, deadline, *, overlay=None):
         frozen = self.state / "caller-public-check.py"
         if frozen.read_bytes() != self.public_raw:
             raise ValueError("frozen public script changed")
@@ -289,6 +311,15 @@ class CandidateScriptAcceptance(ScriptAcceptance):
             # Use the original builder,not ordinary execute: no persistent
             # tmp/HOME/cache,public client or socket enters this checker.
             argv = CpuExecution.builder(self.execution, self.workspace, command)
+            if overlay is not None:
+                trial, target = overlay
+                argv[-len(command) : -len(command)] = [
+                    "--remount-ro",
+                    "/workspace",
+                    "--ro-bind",
+                    str(trial),
+                    target,
+                ]
             argv[-len(command) : -len(command)] = ["--ro-bind", str(frozen), PUBLIC_TESTS_PATH]
         else:
             argv = self.execution.builder(self.workspace, command)

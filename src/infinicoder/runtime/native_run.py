@@ -127,6 +127,7 @@ class NativeRunCore:
         final = None
         acceptance_error = error = None
         result = {}
+        search = None
         agent = None
         ledger_ref = ""
         auxiliary = None
@@ -203,6 +204,8 @@ class NativeRunCore:
                             raise UnsupportedCore(
                                 "public task context must yield a command or NativeTaskBinding"
                             )
+                        repair = request.analogy_repair
+                        original_source = repair.capture(request) if repair is not None else None
                         describe_scope = (
                             scope_adapter.public_contract if scope_adapter is not None else None
                         )
@@ -341,6 +344,12 @@ class NativeRunCore:
                                     )
                                 else:
                                     result = agent.run(task)
+                                    if repair is not None and original_source is not None:
+                                        search = repair.run(
+                                            request, deadline, original=original_source
+                                        )
+                                    elif repair is not None:
+                                        search = dict(status="unsupported", attempts=[])
         except CoreDeadline as exc:
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="TaskDeadline", submission="")
@@ -356,6 +365,8 @@ class NativeRunCore:
             # that has no ordinary exit message. Never run another model step.
             if agent is not None:
                 agent.save(trajectory)
+        if search is not None:
+            result = dict(result, analogy_repair=search)
         if not interrupted:
             try:
                 verify_scope = scope_adapter.verify_scope if scope_adapter is not None else None

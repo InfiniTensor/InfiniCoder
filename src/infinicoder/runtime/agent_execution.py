@@ -317,6 +317,7 @@ class CoreRequest:
     planning_adapter: Any = None
     candidate_search: Any = None
     implementation_proposal: Any = None
+    analogy_repair: Any = None
 
 
 @dataclass(frozen=True)
@@ -400,6 +401,12 @@ def validate_native_request(request):
             )
         adapter.validate(request)
 
+    if request.analogy_repair is not None:
+        from infinicoder.search.analogy_repair import AnalogyRepair
+
+        if type(request.analogy_repair) is not AnalogyRepair:
+            raise UnsupportedCore("explicit source analogy policy required")
+        request.analogy_repair.validate(request)
     if request.implementation_proposal is not None:
         from infinicoder.runtime.implementation_proposal import ImplementationProposal
 
@@ -469,6 +476,7 @@ def validate_runtime_request(request, runtime):
         "planning_adapter",
         "candidate_search",
         "implementation_proposal",
+        "analogy_repair",
     )
     if any(getattr(request, name) is not None for name in native):
         raise UnsupportedCore(

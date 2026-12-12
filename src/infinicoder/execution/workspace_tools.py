@@ -187,7 +187,7 @@ def run_process(
 
 
 class Workspace:
-    def __init__(self, root, allowed_paths=(), validate_python=False):
+    def __init__(self, root, allowed_paths=(), validate_python=False, *, preserve_mode=False):
         self.root = Path(root).resolve()
         if not self.root.is_dir():
             raise ValueError("Workspace must exist")
@@ -195,6 +195,7 @@ class Workspace:
         if type(validate_python) is not bool:
             raise ValueError("validate_python must be bool")
         self.validate_python = validate_python
+        self.preserve_mode = preserve_mode
 
     def path(self, relative, write=False):
         raw = Path(relative)
@@ -329,13 +330,21 @@ class Workspace:
             # Detect ordinary concurrent edits before replace; use OS isolation for hostile races.
             if (sha256(p.read_bytes()) if p.exists() else None) != expected_hash:
                 raise ValueError("Concurrent edit conflict")
+            if self.preserve_mode and actual is not None:
+                # Preserve ordinary access bits only, never special mode bits.
+                os.chmod(temp, p.stat().st_mode & 0o777)
             os.replace(temp, p)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
         return {"path": str(p.relative_to(self.root)), "before": actual, "after": sha256(encoded)}
 
-    def revision(self, excluded_paths=()):
+    def revision(self, excluded_paths=(), *, deadline=None):
+        def check_time():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("workspace revision deadline exceeded")
+
+        check_time()
         ignored = {".git", ".infinicoder", "__pycache__", ".pytest_cache"}
         excluded = tuple(p.rstrip("/") for p in excluded_paths)
         hashes = []
@@ -343,6 +352,7 @@ class Workspace:
             links = []
             regular = []
             for name in dirs:
+                check_time()
                 if name in ignored:
                     continue
                 path = Path(folder, name)
@@ -355,9 +365,11 @@ class Workspace:
                     regular.append(name)
             dirs[:] = sorted(regular)
             for name in sorted(links):
+                check_time()
                 path = Path(folder, name)
                 hashes.append(path.relative_to(self.root).as_posix() + ":link:" + os.readlink(path))
             for name in sorted(files):
+                check_time()
                 path = Path(folder, name)
                 rel = path.relative_to(self.root).as_posix()
                 if (
@@ -370,9 +382,13 @@ class Workspace:
                     hashes.append(rel + ":link:" + os.readlink(path))
                     continue
                 # Stream all files (including non-source) without a file count cutoff.
+                if deadline is not None and not path.is_file():
+                    raise ValueError("bounded revision requires regular files")
                 h = hashlib.sha256()
                 with path.open("rb") as f:
                     for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        check_time()
                         h.update(chunk)
                 hashes.append(path.relative_to(self.root).as_posix() + ":" + h.hexdigest())
+        check_time()
         return sha256("\n".join(hashes).encode())
