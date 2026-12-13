@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 from pathlib import Path
+import sys
 import time
 
 from infinicoder.runtime.agent_execution import CoreBudget, UnsupportedCore
@@ -74,6 +75,8 @@ def inspect_task(
     implementation_paths=(),
     public_check_script=None,
     check_script=None,
+    state_dir=None,
+    python_environment=None,
 ):
     """Pure selection: no model, tokenizer, checker, write, or task execution."""
     policy = policy or SolvePolicy()
@@ -185,11 +188,37 @@ def inspect_task(
             delivered=None,
             outcome="not_run",
         )
+    if policy.backend == "native":
+        from infinicoder.execution.native_cpu import cpu_mounts, validate_cpu_script
+
+        mounts = cpu_mounts(Path(python_environment or sys.prefix).resolve())
+        for key, script, reason in (
+            ("public_feedback", public_check_script, "caller_public_check"),
+            ("final_acceptance", check_script, "independent_check_script"),
+        ):
+            if script is None:
+                modules[key].update(selected=False, reason="not_supplied")
+                continue
+            try:
+                validate_cpu_script(script, workspace, state_dir, mounts)
+                if (
+                    key == "public_feedback"
+                    and check_script
+                    and Path(script).samefile(check_script)
+                ):
+                    raise UnsupportedCore("public and independent scripts must be distinct")
+            except (ValueError, OSError) as exc:
+                modules[key].update(selected=False, reason=str(exc))
+            else:
+                modules[key].update(selected=True, reason=reason)
     if policy.verify_analogies:
         from infinicoder.search.analogy_repair import validate_repair_inputs
 
         try:
-            validate_repair_inputs(workspace, watched, public_check_script, check_script)
+            validate_repair_inputs(workspace, watched)
+            for key in ("public_feedback", "final_acceptance"):
+                if not modules[key]["selected"]:
+                    raise UnsupportedCore(f"{key} required ({modules[key]['reason']})")
         except (ValueError, OSError) as exc:
             modules["source_analogies"].update(selected=False, reason=str(exc))
     text = spec.task.lower()
@@ -297,6 +326,8 @@ def solve(
         implementation_paths=watched,
         public_check_script=public_check_script,
         check_script=check_script,
+        state_dir=state_dir,
+        python_environment=python_environment,
     )
     report.update(version=__version__, model=model_config.model, context=asdict(model_profile))
     modules = report["modules"]
@@ -363,11 +394,6 @@ def solve(
             pyvenv_sha256=hashlib.sha256((runtime_path / "pyvenv.cfg").read_bytes()).hexdigest()
             if (runtime_path / "pyvenv.cfg").is_file()
             else None,
-        )
-        modules["final_acceptance"].update(selected=True, reason="independent_check_script")
-        modules["public_feedback"].update(
-            selected=public_check_script is not None,
-            reason="caller_public_check" if public_check_script else "not_supplied",
         )
         # Report only after complete contract validation; invalid calls must not create state.
         from infinicoder.runtime.agent_execution import validate_native_request

@@ -1,7 +1,8 @@
 """Source inference, isolated public checks and conservative delivery."""
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
+import io
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,12 @@ from infinicoder.app.task_solver import SolvePolicy, inspect_task
 from infinicoder.execution.workspace_tools import ProcessCancelled, Workspace
 from infinicoder.models.budget import ModelProfile
 from infinicoder.planning.task_contract import TaskSpec
-from infinicoder.runtime.agent_execution import CoreBudget, CoreRequest, ModelBinding, UnsupportedCore
+from infinicoder.runtime.agent_execution import (
+    CoreBudget,
+    CoreRequest,
+    ModelBinding,
+    UnsupportedCore,
+)
 from infinicoder.search.analogy_repair import AnalogyRepair
 
 SOURCE = b"""def display(item):
@@ -244,6 +250,63 @@ class SourceAnalogies(unittest.TestCase):
         options = dict(implementation_paths=["impl.py"], public_check_script=public)
         self.assertFalse(selected(check_script=public, **options))
         self.assertTrue(selected(check_script=final, **options))
+        self.assertFalse(
+            selected(check_script=final, **dict(options, implementation_paths=["./impl.py"]))
+        )
+        self.assertFalse(selected(check_script=final, state_dir=public.parent, **options))
+        for script in (public, final):
+            with script.open("wb") as stream:
+                stream.truncate(1024**2)
+                self.assertTrue(selected(check_script=final, **options))
+                stream.truncate(1024**2 + 1)
+                self.assertFalse(selected(check_script=final, **options))
+                stream.truncate(0)
+
+    def test_cli_inspection_matches_api_without_creating_state(self):
+        from infinicoder.app.solve_cli import main
+
+        root = self.request.state_dir
+        state = root / "new-state"
+        spec, public, final = root / "spec.json", root / "public.py", root / "final.py"
+        spec.write_text('{"task": "repair"}')
+        public.touch()
+        final.touch()
+        for path in ("impl.py", "./impl.py"):
+            api = inspect_task(
+                self.request.spec,
+                self.request.workspace,
+                policy=SolvePolicy(backend="native", verify_analogies=True),
+                implementation_paths=[path],
+                public_check_script=public,
+                check_script=final,
+                state_dir=state,
+            )
+            args = [
+                "inspect",
+                "--workspace",
+                str(self.request.workspace),
+                "--spec",
+                str(spec),
+                "--state-dir",
+                str(state),
+                "--backend",
+                "native",
+                "--verify-analogies",
+                "--implementation-path",
+                path,
+                "--public-check-script",
+                str(public),
+                "--check-script",
+                str(final),
+            ]
+            with redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main(args), 0)
+            modules = json.loads(stdout.getvalue())["modules"]
+            self.assertEqual(modules, api["modules"])
+            self.assertTrue(modules["public_feedback"]["selected"])
+            self.assertTrue(modules["final_acceptance"]["selected"])
+            self.assertEqual(modules["source_analogies"]["selected"], path == "impl.py")
+            self.assertFalse(state.exists())
 
     def test_missing_contrast_ambiguity_and_expiry_leave_source_alone(self):
         for check, status in (
@@ -344,15 +407,28 @@ raise SystemExit(int(bool(bad)))
         )
         execution = CandidateCpuExecution(root / "scratch", state)
         acceptance = CandidateScriptAcceptance(
-            final, execution, public_script=public, workspace=work, state=state,
-            coverage="display key", observed_paths=("impl.py",), feedback="reports",
+            final,
+            execution,
+            public_script=public,
+            workspace=work,
+            state=state,
+            coverage="display key",
+            observed_paths=("impl.py",),
+            feedback="reports",
         )
         binding = ModelBinding("test", {"api_base": "http://localhost"}, "unused")
         self.request = CoreRequest(
-            TaskSpec("repair display"), work, state, ModelProfile(8192, 1024),
-            CoreBudget(8, 60, 10), execution,
-            SimpleNamespace(identity="fixed", validate=lambda req: None,
-                            open=lambda req, deadline: nullcontext(binding)),
+            TaskSpec("repair display"),
+            work,
+            state,
+            ModelProfile(8192, 1024),
+            CoreBudget(8, 60, 10),
+            execution,
+            SimpleNamespace(
+                identity="fixed",
+                validate=lambda req: None,
+                open=lambda req, deadline: nullcontext(binding),
+            ),
             acceptance,
         )
 
@@ -361,7 +437,8 @@ raise SystemExit(int(bool(bad)))
         request.state_dir.mkdir()
         self.file.chmod(0o755)
         py_compile.compile(
-            str(self.file), doraise=True,
+            str(self.file),
+            doraise=True,
             invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
         )
         checker = request.acceptance_adapter

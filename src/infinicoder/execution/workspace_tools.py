@@ -262,7 +262,15 @@ class Workspace:
         }
 
     def edit(
-        self, path, expected_hash, content=None, old=None, new=None, start=None, end=None, *,
+        self,
+        path,
+        expected_hash,
+        content=None,
+        old=None,
+        new=None,
+        start=None,
+        end=None,
+        *,
         deadline=None,
     ):
         p = self.path(path, write=True)

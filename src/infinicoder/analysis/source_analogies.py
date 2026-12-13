@@ -65,7 +65,8 @@ def _expression_slots(source, changed):
         raw = lines[node.lineno - 1].encode()
         start = (
             node.end_col_offset - len(node.attr.encode())
-            if kind == "attribute" else node.col_offset
+            if kind == "attribute"
+            else node.col_offset
         )
         # Compare boundaries first, without retaining a copy of the line per node.
         yield node.lineno, kind, node.col_offset, start, len(raw) - node.end_col_offset

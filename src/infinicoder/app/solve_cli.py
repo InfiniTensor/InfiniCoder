@@ -85,6 +85,8 @@ def main(argv=None):
             implementation_paths=args.implementation_path,
             public_check_script=args.public_check_script,
             check_script=args.check_script,
+            state_dir=args.state_dir,
+            python_environment=args.python_env,
             plan_paths=args.plan_path,
             budget=budget,
         )

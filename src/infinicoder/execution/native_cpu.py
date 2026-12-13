@@ -14,6 +14,30 @@ from infinicoder.verification.verification import Snapshot, parse_test_summary, 
 from infinicoder.execution.workspace_tools import run_process
 
 
+def cpu_mounts(runtime):
+    values = [Path(p) for p in ("/usr", "/bin", "/sbin", "/lib", "/lib64") if Path(p).exists()]
+    if not any(runtime.is_relative_to(p) for p in values):
+        values.append(runtime)
+    return values
+
+
+def validate_cpu_script(script, workspace, state, mounts):
+    """Check script placement without executing or freezing the caller's code."""
+    if not script:
+        raise UnsupportedCore("caller check script required")
+    path = Path(script).absolute()
+    if not path.is_file() or any(p.is_symlink() for p in (path, *path.parents)):
+        raise UnsupportedCore("expected a standalone regular check script")
+    excluded = [workspace, *mounts]
+    if state is not None:
+        excluded.append(state)
+    resolved = path.resolve()
+    if any(resolved.is_relative_to(Path(root).resolve()) for root in excluded):
+        raise UnsupportedCore("check script must be outside workspace, state and runtime mounts")
+    if path.stat().st_size > 1024**2:
+        raise UnsupportedCore("check script must be at most 1 MiB")
+
+
 class CpuExecution(NativeSandboxExecution):
     """Only system/runtime files and /workspace are exposed;no host-root bind."""
 
@@ -36,10 +60,7 @@ class CpuExecution(NativeSandboxExecution):
         )
 
     def mounts(self):
-        values = [Path(p) for p in ("/usr", "/bin", "/sbin", "/lib", "/lib64") if Path(p).exists()]
-        if not any(self.runtime.is_relative_to(p) for p in values):
-            values.append(self.runtime)
-        return values
+        return cpu_mounts(self.runtime)
 
     def builder(self, workspace, command):
         if self.program is None:
@@ -158,25 +179,9 @@ class ScriptAcceptance:
             raise UnsupportedCore(
                 "CPU profile uses explicit check_script;use a custom acceptance adapter for TaskSpec.checks"
             )
-        workspace = Path(request.workspace).resolve()
-        state = Path(request.state_dir).resolve()
-        if (
-            any(p.is_symlink() for p in (self.script, *self.script.parents))
-            or not self.script.is_file()
-            or self.script.resolve().is_relative_to(workspace)
-            or self.script.resolve().is_relative_to(state)
-        ):
-            raise UnsupportedCore(
-                "trusted regular check_script must be outside workspace and fresh state"
-            )
-        if any(
-            self.script.resolve().is_relative_to(path.resolve()) for path in self.execution.mounts()
-        ):
-            raise UnsupportedCore(
-                "trusted check_script must be outside exposed system/runtime mounts"
-            )
-        if self.script.stat().st_size > 1024**2:
-            raise UnsupportedCore("standalone check_script must be at most1MiB")
+        validate_cpu_script(
+            self.script, request.workspace, request.state_dir, self.execution.mounts()
+        )
         if self.raw is None:
             self.raw = self.script.read_bytes()
 

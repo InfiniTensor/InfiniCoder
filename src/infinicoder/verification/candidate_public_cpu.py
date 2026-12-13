@@ -21,7 +21,7 @@ from infinicoder.verification.candidate_public_check import (
     CandidatePublicCheck,
     PublicCandidateVerdict,
 )
-from infinicoder.execution.native_cpu import CpuExecution, ScriptAcceptance
+from infinicoder.execution.native_cpu import CpuExecution, ScriptAcceptance, validate_cpu_script
 from infinicoder.verification.verification import parse_test_summary, outcome_acceptable
 from infinicoder.execution.workspace_tools import run_process
 
@@ -186,18 +186,9 @@ class CandidateScriptAcceptance(ScriptAcceptance):
 
     def _validate_public(self):
         path = self.public_script
-        if (
-            not path.is_file()
-            or any(p.is_symlink() for p in (path, *path.parents))
-            or path.resolve().is_relative_to(self.workspace)
-            or path.resolve().is_relative_to(self.state)
-            or path.resolve() == self.script.resolve()
-            or any(path.resolve().is_relative_to(p.resolve()) for p in self.execution.mounts())
-            or path.stat().st_size > 1024**2
-        ):
-            raise UnsupportedCore(
-                "distinct standalone caller public script outside workspace,state and runtime mounts required"
-            )
+        validate_cpu_script(path, self.workspace, self.state, self.execution.mounts())
+        if path.samefile(self.script):
+            raise UnsupportedCore("public and independent scripts must be distinct")
         raw = path.read_bytes()
         if self.public_raw is None:
             self.public_raw = raw

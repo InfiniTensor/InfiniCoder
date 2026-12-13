@@ -11,7 +11,7 @@ from typing import Callable
 
 from infinicoder.analysis.source_analogies import MAX_ALTERNATIVES, alternatives, recovery_options
 from infinicoder.execution.workspace_tools import ProcessCancelled, Workspace
-from infinicoder.runtime.agent_execution import UnsupportedCore
+from infinicoder.runtime.agent_execution import UnsupportedCore, validate_observation_path
 
 
 class _StaleWorkspace(Exception):
@@ -19,6 +19,7 @@ class _StaleWorkspace(Exception):
 
 
 def _target(workspace, path):
+    validate_observation_path(path)
     if not isinstance(path, str) or not path.endswith(".py"):
         raise UnsupportedCore("one Python implementation path required")
     target = Workspace(workspace).path(path, write=True)
@@ -27,20 +28,10 @@ def _target(workspace, path):
     return target
 
 
-def validate_repair_inputs(workspace, paths, public_script, final_script):
+def validate_repair_inputs(workspace, paths):
     if len(paths) != 1:
         raise UnsupportedCore("source analogies require exactly one implementation path")
     _target(workspace, paths[0])
-    for script in (public_script, final_script):
-        if not script or not Path(script).is_file():
-            raise UnsupportedCore("public and final scripts required outside the workspace")
-        path = Path(script).absolute()
-        if path.resolve().is_relative_to(Path(workspace).resolve()) or any(
-            p.is_symlink() for p in (path, *path.parents)
-        ):
-            raise UnsupportedCore("expected standalone scripts outside the workspace")
-    if Path(public_script).samefile(final_script):
-        raise UnsupportedCore("public and independent scripts must be distinct")
 
 
 def _cases(code, report):

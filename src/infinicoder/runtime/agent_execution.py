@@ -5,7 +5,7 @@ They own sandbox setup, physical-request accounting and independent acceptance.
 """
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from contextlib import contextmanager
 import hashlib
@@ -22,6 +22,20 @@ NATIVE_CORE = "native_infinilm_v1"
 
 class UnsupportedCore(ValueError):
     """The selected core cannot preserve the requested execution contract."""
+
+
+def validate_observation_path(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\\" in value
+        or ":" in value
+        or "\0" in value
+        or PurePosixPath(value).is_absolute()
+        or ".." in PurePosixPath(value).parts
+        or str(PurePosixPath(value)) != value
+    ):
+        raise ValueError("normalized workspace-relative observation paths required")
 
 
 @dataclass(frozen=True)
@@ -186,20 +200,8 @@ class CallerPublicOperation:
             self.observed_paths
         ):
             raise ValueError("distinct caller-observed paths required")
-        from pathlib import PurePosixPath
-
         for value in self.observed_paths:
-            if (
-                not isinstance(value, str)
-                or not value
-                or "\\" in value
-                or ":" in value
-                or "\0" in value
-                or PurePosixPath(value).is_absolute()
-                or ".." in PurePosixPath(value).parts
-                or str(PurePosixPath(value)) != value
-            ):
-                raise ValueError("normalized workspace-relative observation paths required")
+            validate_observation_path(value)
         if not isinstance(self.side_effects, tuple) or any(
             not isinstance(x, str) for x in self.side_effects
         ):
