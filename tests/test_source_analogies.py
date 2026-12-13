@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import py_compile
 import subprocess
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 from infinicoder.analysis.source_analogies import alternatives
 from infinicoder.app.task_solver import SolvePolicy, inspect_task
-from infinicoder.execution.workspace_tools import Workspace
+from infinicoder.execution.workspace_tools import ProcessCancelled, Workspace
 from infinicoder.models.budget import ModelProfile
 from infinicoder.planning.task_contract import TaskSpec
 from infinicoder.runtime.agent_execution import CoreBudget, CoreRequest, ModelBinding, UnsupportedCore
@@ -101,6 +102,8 @@ class SourceAnalogies(unittest.TestCase):
         result = repair.run(self.request, time.monotonic() + 10, original=original)
         self.assertEqual(result["status"], "delivered")
         self.assertEqual((self.request.state_dir / result["backup"]).read_bytes(), model)
+        if os.name == "posix":
+            self.assertEqual((self.request.state_dir / result["backup"]).stat().st_mode & 0o077, 0)
         self.assertEqual(self.file.read_bytes(), SOURCE.replace(b"item.title", b"item.key"))
 
     def test_probe_failures_abstain_without_swallowing_cancellation(self):
@@ -114,6 +117,103 @@ class SourceAnalogies(unittest.TestCase):
         problem = KeyboardInterrupt()
         with self.assertRaises(KeyboardInterrupt):
             self.run_probe(fail)
+        problem = ProcessCancelled("stop")
+        with self.assertRaises(ProcessCancelled):
+            self.run_probe(fail)
+
+    def test_preserve_independent_changes_and_reject_overlapping_edits(self):
+        original = SOURCE + b"\ndef total(a,b): return a-b\n"
+        model = original.replace(b"a-b", b"a+b")
+        self.file.write_bytes(model)
+        repair = AnalogyRepair("impl.py", lambda data, _: report(data.count(b"item.key") == 2))
+        result = repair.run(self.request, time.monotonic() + 30, original=original)
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(self.file.read_bytes(), model.replace(b"item.title", b"item.key"))
+        conflict = model.replace(b"item.title", b"item.title or item.alias")
+        self.file.write_bytes(conflict)
+        result = repair.run(self.request, time.monotonic() + 30, original=original)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(self.file.read_bytes(), conflict)
+
+    def test_reverse_only_a_public_regression_and_keep_other_changes(self):
+        original = SOURCE + b"\ndef extra(x): return x.ok\ndef total(a,b): return a-b\n"
+        model = original.replace(b"x.ok", b"x.broken").replace(b"a-b", b"a+b")
+        self.file.write_bytes(model)
+
+        def check(data, deadline):
+            _, result = report(data.count(b"item.key") == 2)
+            if b"x.broken" in data:
+                result["passed_cases"].pop(0)
+                result["passed"] -= 1
+                result["failed"] += 1
+                result["status"] = "failed"
+                result.setdefault("witnesses", []).append(
+                    dict(case="simple", input=1, expected=2, actual=0)
+                )
+            return int(bool(result["failed"])), result
+
+        repair = AnalogyRepair("impl.py", check)
+        result = repair.run(self.request, time.monotonic() + 30, original=original)
+        self.assertEqual(result["status"], "delivered")
+        self.assertLessEqual(len(result["attempts"]), 6)
+        self.assertEqual(
+            self.file.read_bytes(),
+            original.replace(b"item.title", b"item.key").replace(b"a-b", b"a+b"),
+        )
+
+    def test_narrow_a_bulk_rename_to_the_inferred_site(self):
+        original = SOURCE + (
+            b"\ndef caption(item): return item.title\n"
+            b"def description(item): return item.title\n"
+            b"def total(a,b): return a-b\n"
+        )
+        model = original.replace(b"item.title", b"item.key").replace(b"a-b", b"a+b")
+        self.file.write_bytes(model)
+
+        def check(data, deadline):
+            if b"return item.key" not in data:
+                return report(b"item.key" in data.split(b"def lookup")[0])
+            code, result = report(False)
+            result["passed_cases"] = [dict(case_id="other", input=2, expected=4, actual=4)]
+            result["witnesses"] = [dict(case="simple", input=1, expected=2, actual=0)]
+            return code, result
+
+        result = AnalogyRepair("impl.py", check).run(
+            self.request, time.monotonic() + 30, original=original
+        )
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(len(result["reverted_lines"]), 2)
+        self.assertEqual(
+            self.file.read_bytes(),
+            original.replace(b"item.title", b"item.key", 1).replace(b"a-b", b"a+b"),
+        )
+
+    def test_existing_backup_is_not_overwritten(self):
+        model = SOURCE.replace(b"item.title", b"item.other")
+        self.file.write_bytes(model)
+        backup = self.request.state_dir / "pre-repair-source.bin"
+        backup.write_bytes(b"existing")
+        result = AnalogyRepair("impl.py", lambda data, _: report(data.count(b"item.key") == 2)).run(
+            self.request, time.monotonic() + 30, original=SOURCE
+        )
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(backup.read_bytes(), b"existing")
+        self.assertEqual(self.file.read_bytes(), model)
+
+    def test_expiry_during_sync_does_not_commit(self):
+        clock = SimpleNamespace(now=0)
+
+        def slow_sync(fd):
+            clock.now = 61
+
+        with (
+            patch("time.monotonic", side_effect=lambda: clock.now),
+            patch("os.fsync", side_effect=slow_sync),
+        ):
+            result = self.run_probe(lambda data, _: report(data.count(b"item.key") == 2))
+        self.assertEqual(result["status"], "expired")
+        self.assertEqual(self.file.read_bytes(), SOURCE)
+        self.assertFalse(list(self.file.parent.glob(".ic-edit-*")))
 
     def test_revision_deadline_interrupts_large_file_reads(self):
         with self.file.open("wb") as stream:
@@ -298,3 +398,20 @@ raise SystemExit(int(bool(bad)))
         self.assertTrue(outcome.success, outcome)
         self.assertEqual(outcome.native_result["analogy_repair"]["status"], "delivered")
         self.assertEqual(outcome.agent_calls, 0)
+
+    def test_probe_cancellation_skips_final_acceptance(self):
+        try:
+            from infinicoder.runtime.native_agent import NativeAgent
+        except ModuleNotFoundError as exc:
+            self.skipTest(str(exc))
+        from infinicoder.runtime.native_run import NativeRunCore
+
+        def cancel(data, deadline):
+            raise ProcessCancelled("stop")
+
+        request = replace(self.request, analogy_repair=AnalogyRepair("impl.py", cancel))
+        with patch.object(NativeAgent, "run", return_value={"exit_status": "Submitted"}):
+            outcome = NativeRunCore().run(request)
+        self.assertEqual(outcome.exit_reason, "Interrupted")
+        self.assertIsNone(outcome.final_acceptance)
+        self.assertEqual(self.file.read_bytes(), SOURCE)

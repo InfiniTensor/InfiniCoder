@@ -45,8 +45,15 @@ class ProcessCancelled(RuntimeError):
 
 
 def run_process(
-    argv, cwd, timeout=120, max_output=12000, env=None, spool_cap=64 * 1024 * 1024, cancelled=None,
-    *, stderr_tail=None,
+    argv,
+    cwd,
+    timeout=120,
+    max_output=12000,
+    env=None,
+    spool_cap=64 * 1024 * 1024,
+    cancelled=None,
+    *,
+    stderr_tail=None,
 ):
     """Drain a pipe into a bounded spool; kill owned process tree on limits.
 
@@ -254,7 +261,10 @@ class Workspace:
             "text": "\n".join(lines[start - 1 : start - 1 + count]),
         }
 
-    def edit(self, path, expected_hash, content=None, old=None, new=None, start=None, end=None):
+    def edit(
+        self, path, expected_hash, content=None, old=None, new=None, start=None, end=None, *,
+        deadline=None,
+    ):
         p = self.path(path, write=True)
         exists = p.exists()
         data = p.read_bytes() if exists else b""
@@ -290,7 +300,7 @@ class Workspace:
             encoded = result.encode("utf-8")
             if len(encoded) > 1_000_000:
                 raise ValueError("Edit too large")
-            self._atomic_replace(p, encoded, expected_hash, actual)
+            self._atomic_replace(p, encoded, expected_hash, actual, deadline=deadline)
             return {
                 "path": path,
                 "before": actual,
@@ -326,9 +336,9 @@ class Workspace:
         encoded = result.encode("utf-8")
         if len(encoded) > 1_000_000:
             raise ValueError("Edit too large")
-        return self._atomic_replace(p, encoded, expected_hash, actual)
+        return self._atomic_replace(p, encoded, expected_hash, actual, deadline=deadline)
 
-    def _atomic_replace(self, p, encoded, expected_hash, actual):
+    def _atomic_replace(self, p, encoded, expected_hash, actual, *, deadline=None):
         if self.validate_python:
             from infinicoder.analysis.syntax_edits import preflight
 
@@ -346,6 +356,8 @@ class Workspace:
             if self.preserve_mode and actual is not None:
                 # Preserve ordinary access bits only, never special mode bits.
                 os.chmod(temp, p.stat().st_mode & 0o777)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("edit deadline exhausted before replacement")
             os.replace(temp, p)
         finally:
             if os.path.exists(temp):

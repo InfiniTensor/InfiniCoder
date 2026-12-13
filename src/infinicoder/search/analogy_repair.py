@@ -3,13 +3,14 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
 from typing import Callable
 
-from infinicoder.analysis.source_analogies import alternatives
-from infinicoder.execution.workspace_tools import Workspace
+from infinicoder.analysis.source_analogies import MAX_ALTERNATIVES, alternatives, recovery_options
+from infinicoder.execution.workspace_tools import ProcessCancelled, Workspace
 from infinicoder.runtime.agent_execution import UnsupportedCore
 
 
@@ -134,6 +135,8 @@ class AnalogyRepair:
             receipt["status"] = self._try(request, cutoff, receipt, original)
         except _StaleWorkspace:
             receipt["status"] = "stale"
+        except TimeoutError:
+            receipt["status"] = "expired"
         except (
             ValueError,
             KeyError,
@@ -177,6 +180,8 @@ class AnalogyRepair:
             receipt["attempts"].append(record)
             try:
                 result = self.probe(data, cutoff)
+            except ProcessCancelled:
+                raise
             except (RuntimeError, subprocess.SubprocessError) as exc:
                 record["probe_error"] = type(exc).__name__
                 raise ValueError("public probe unavailable") from exc
@@ -188,43 +193,79 @@ class AnalogyRepair:
             record.update(failed=sorted(failed), total=len(cases))
             return cases, failed
 
-        cases_before, failures = check(raw, "agent", None)
-        if not failures:
+        cases_before, agent_failures = check(raw, "agent", None)
+        if not agent_failures:
             return "agent_passed"
+        failures = agent_failures
         if raw != original:
             base_cases, failures = check(original, "original", None)
             if base_cases != cases_before:
                 return "case_drift"
         if not failures or len(failures) == len(cases_before):
             return "no_contrast"
-        winners = []
+        proposals = {}
         for edit in edits:
-            candidate = edit.apply(source)
-            compile(candidate, self.path, "exec", dont_inherit=True)
-            cases, failed = check(candidate.encode(), edit.rule, edit.line)
-            if cases != cases_before:
+            candidate = edit.on_current(source, current)
+            if candidate is not None:
+                proposals[candidate] = edit
+        if not proposals:
+            return "conflict"
+        # If the model already made the inferred edit, its remaining failures
+        # may be caused by a different change. Only consider proven regressions.
+        tested = set()
+        winners = []
+
+        def evaluate(options):
+            for candidate, (edit, reverted) in options.items():
+                if candidate == current or candidate in tested:
+                    continue
+                tested.add(candidate)
+                compile(candidate, self.path, "exec", dont_inherit=True)
+                cases, failed = check(candidate.encode(), edit.rule, edit.line)
+                if reverted:
+                    receipt["attempts"][-1]["reverted_lines"] = reverted
+                if cases != cases_before:
+                    return False
+                if not failed:
+                    winners.append((candidate, edit, reverted))
+            return True
+
+        if current not in proposals and not evaluate({c: (e, ()) for c, e in proposals.items()}):
+            return "case_drift"
+        if not winners and agent_failures - failures:
+            reversals = {}
+            for restored, option in recovery_options(source, current, proposals):
+                if restored not in tested and restored != current:
+                    reversals[restored] = option
+                if len(tested) + len(reversals) > MAX_ALTERNATIVES:
+                    return "ambiguous"
+            if not evaluate(reversals):
                 return "case_drift"
-            if not failed:
-                winners.append(edit)
         if len(winners) != 1:
             return "ambiguous" if winners else "rejected"
-        (winner,) = winners
+        ((accepted, winner, reverted),) = winners
         if file.stat().st_nlink != 1:
             return "stale"
         if time.monotonic() >= cutoff:
             return "expired"
         if raw != original:
             backup = Path(request.state_dir) / "pre-repair-source.bin"
-            with backup.open("xb") as stream:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
                 stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
             receipt["backup"] = backup.name
             if time.monotonic() >= cutoff:
                 return "expired"
+            if workspace.revision(deadline=cutoff) != revision:
+                return "stale"
         receipt["change"] = workspace.edit(
             self.path,
             receipt["source_sha256"],
             old=current,
-            new=winner.apply(source),
+            new=accepted,
+            deadline=cutoff,
         )
-        receipt.update(line=winner.line, rule=winner.rule)
+        receipt.update(line=winner.line, rule=winner.rule, reverted_lines=reverted)
         return "delivered"

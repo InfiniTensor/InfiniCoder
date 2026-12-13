@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 
+from infinicoder.execution.workspace_tools import ProcessCancelled
 from infinicoder.runtime.agent_execution import (
     CoreOutcome,
     FinalAcceptance,
@@ -356,7 +357,7 @@ class NativeRunCore:
         except CoreDeadline as exc:
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="TaskDeadline", submission="")
-        except KeyboardInterrupt as exc:
+        except (KeyboardInterrupt, ProcessCancelled) as exc:
             interrupted = True
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="Interrupted", submission="")
