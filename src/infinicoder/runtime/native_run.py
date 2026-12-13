@@ -128,6 +128,7 @@ class NativeRunCore:
         acceptance_error = error = None
         result = {}
         search = None
+        coding_complete = False
         agent = None
         ledger_ref = ""
         auxiliary = None
@@ -344,12 +345,14 @@ class NativeRunCore:
                                     )
                                 else:
                                     result = agent.run(task)
-                                    if repair is not None and original_source is not None:
-                                        search = repair.run(
-                                            request, deadline, original=original_source
-                                        )
-                                    elif repair is not None:
-                                        search = dict(status="unsupported", attempts=[])
+                                    coding_complete = True
+                    # A disconnected public client may still have a running check.
+                    # Leaving public_command joins those workers before any write.
+                    if coding_complete and repair is not None:
+                        if original_source is None:
+                            search = dict(status="unsupported", attempts=[])
+                        else:
+                            search = repair.run(request, deadline, original=original_source)
         except CoreDeadline as exc:
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="TaskDeadline", submission="")

@@ -45,15 +45,20 @@ class ProcessCancelled(RuntimeError):
 
 
 def run_process(
-    argv, cwd, timeout=120, max_output=12000, env=None, spool_cap=64 * 1024 * 1024, cancelled=None
+    argv, cwd, timeout=120, max_output=12000, env=None, spool_cap=64 * 1024 * 1024, cancelled=None,
+    *, stderr_tail=None,
 ):
     """Drain a pipe into a bounded spool; kill owned process tree on limits.
 
+    Pass a bytearray to drain stderr separately and keep its last 4096 bytes.
+    The spool limit then applies to each stream independently.
     Resource control is not filesystem/network isolation. Use an external
     sandbox for candidate code that must not access the host.
     """
     import threading
 
+    if stderr_tail is not None and not isinstance(stderr_tail, bytearray):
+        raise TypeError("stderr_tail must be a bytearray")
     if cancelled is not None and not callable(cancelled):
         raise TypeError("cancelled must be a caller callback")
     if cancelled is not None and cancelled():
@@ -75,34 +80,35 @@ def run_process(
             env=clean_environment(env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.STDOUT if stderr_tail is None else subprocess.PIPE,
             **options,
         )
         cap_hit = threading.Event()
-        drained = threading.Event()
         observed = [0]
         errors = []
 
-        def reader():
+        def reader(pipe, tail):
             try:
                 stored = 0
                 while True:
-                    chunk = proc.stdout.read(min(65536, spool_cap - stored + 1))
+                    chunk = pipe.read(min(65536, spool_cap - stored + 1))
                     if not chunk:
                         break
                     if not isinstance(chunk, bytes):
                         raise ValueError("stdout reader returned non-byte data")
-                    observed[0] += len(chunk)
                     allowed = min(len(chunk), spool_cap - stored)
-                    output.write(chunk[:allowed])
+                    if tail is None:
+                        observed[0] += len(chunk)
+                        output.write(chunk[:allowed])
+                    else:
+                        tail.extend(chunk[:allowed])
+                        del tail[:-4096]
                     stored += allowed
                     if allowed < len(chunk):
                         cap_hit.set()
                         break
             except (OSError, ValueError) as error:
                 errors.append(type(error).__name__)
-            finally:
-                drained.set()
 
         def terminate():
             if os.name == "nt":
@@ -123,8 +129,12 @@ def run_process(
                 except ProcessLookupError:
                     pass
 
-        thread = threading.Thread(target=reader, daemon=True)
-        thread.start()
+        streams = [(proc.stdout, None)]
+        if proc.stderr is not None:
+            streams.append((proc.stderr, stderr_tail))
+        threads = [threading.Thread(target=reader, args=pair, daemon=True) for pair in streams]
+        for thread in threads:
+            thread.start()
         timed_out = False
         try:
             deadline = start + timeout
@@ -145,7 +155,9 @@ def run_process(
                 try:
                     proc.wait(timeout=min(0.05, max(0.001, deadline - time.monotonic())))
                     # Finish draining stdout after a fast process exits.
-                    if drained.wait(timeout=min(0.05, max(0, deadline - time.monotonic()))):
+                    for thread in threads:
+                        thread.join(timeout=min(0.05, max(0, deadline - time.monotonic())))
+                    if not any(thread.is_alive() for thread in threads):
                         break
                 except subprocess.TimeoutExpired:
                     continue
@@ -154,14 +166,15 @@ def run_process(
             proc.wait(timeout=10)
             raise
         finally:
-            thread.join(timeout=1)
             # On normal completion a pipe held by descendants also times out;
             # POSIX process-group cleanup handles inherited stdout writers.
-            if thread.is_alive():
-                terminate()
+            for thread, (pipe, _) in zip(threads, streams):
                 thread.join(timeout=1)
-            if not thread.is_alive():
-                proc.stdout.close()
+                if thread.is_alive():
+                    terminate()
+                    thread.join(timeout=1)
+                if not thread.is_alive():
+                    pipe.close()
         output.flush()
         size = output.seek(0, 2)
         output.seek(0)

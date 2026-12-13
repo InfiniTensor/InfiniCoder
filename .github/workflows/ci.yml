@@ -45,6 +45,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
-          python -m pip install -e .
+          python -m pip install -e '.[text]'
       - name: Require real namespace execution
-        run: python -m unittest discover -s tests -p test_collaboration_namespace.py -v
+        run: |
+          python -m unittest discover -s tests -p test_collaboration_namespace.py -v
+          python -m unittest discover -s tests -p test_source_analogies.py -v

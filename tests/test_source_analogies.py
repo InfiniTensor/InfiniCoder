@@ -1,9 +1,14 @@
 """Source inference, isolated public checks and conservative delivery."""
 
+from contextlib import nullcontext
+from dataclasses import replace
+import json
 from pathlib import Path
+import py_compile
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +17,7 @@ from infinicoder.app.task_solver import SolvePolicy, inspect_task
 from infinicoder.execution.workspace_tools import Workspace
 from infinicoder.models.budget import ModelProfile
 from infinicoder.planning.task_contract import TaskSpec
-from infinicoder.runtime.agent_execution import CoreBudget, CoreRequest, UnsupportedCore
+from infinicoder.runtime.agent_execution import CoreBudget, CoreRequest, ModelBinding, UnsupportedCore
 from infinicoder.search.analogy_repair import AnalogyRepair
 
 SOURCE = b"""def display(item):
@@ -192,3 +197,104 @@ class SourceAnalogies(unittest.TestCase):
             AnalogyRepair("missing.py", report).validate(self.request)
         with self.assertRaises(ValueError):
             AnalogyRepair("../other.py", report).validate(self.request)
+
+
+class NativePublicRepair(unittest.TestCase):
+    def setUp(self):
+        from namespace_support import require_namespace
+        from infinicoder.verification.candidate_public_cpu import (
+            CandidateCpuExecution,
+            CandidateScriptAcceptance,
+        )
+
+        require_namespace()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        work = root / "work"
+        work.mkdir()
+        self.file = work / "impl.py"
+        self.file.write_bytes(SOURCE)
+        state = root / "state"
+        public = root / "public.py"
+        public.write_text(
+            """import impl, json, sys
+from types import SimpleNamespace
+print("warning", file=sys.stderr)
+ok, bad = [], []
+for value in ["a", "b"]:
+    item = SimpleNamespace(site="s", title="a", key=value)
+    row = dict(input=value, expected="s/"+value, actual=impl.display(item))
+    if row["actual"] == row["expected"]:
+        ok.append(dict(case_id=value, **row))
+    else:
+        bad.append(dict(case=value, **row))
+print(json.dumps(dict(status="failed" if bad else "passed", passed=len(ok), failed=len(bad),
+                      passed_cases=ok, witnesses=bad)))
+raise SystemExit(int(bool(bad)))
+"""
+        )
+        final = root / "final.py"
+        final.write_text(
+            "from impl import display, lookup\n"
+            "from types import SimpleNamespace\n"
+            "item = SimpleNamespace(site='q', title='old', key='new')\n"
+            "assert display(item) == lookup(item) == 'q/new'\n"
+            "print('1 passed')\n"
+        )
+        execution = CandidateCpuExecution(root / "scratch", state)
+        acceptance = CandidateScriptAcceptance(
+            final, execution, public_script=public, workspace=work, state=state,
+            coverage="display key", observed_paths=("impl.py",), feedback="reports",
+        )
+        binding = ModelBinding("test", {"api_base": "http://localhost"}, "unused")
+        self.request = CoreRequest(
+            TaskSpec("repair display"), work, state, ModelProfile(8192, 1024),
+            CoreBudget(8, 60, 10), execution,
+            SimpleNamespace(identity="fixed", validate=lambda req: None,
+                            open=lambda req, deadline: nullcontext(binding)),
+            acceptance,
+        )
+
+    def test_overlay_ignores_old_bytecode_and_preserves_mode(self):
+        request = self.request
+        request.state_dir.mkdir()
+        self.file.chmod(0o755)
+        py_compile.compile(
+            str(self.file), doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        )
+        checker = request.acceptance_adapter
+        probe = checker.public_raw.replace(
+            b"ok, bad = [], []",
+            b"import os\nassert os.stat(impl.__file__).st_mode & 0o777 == 0o755\nok, bad = [], []",
+        )
+        (request.state_dir / "caller-public-check.py").write_bytes(probe)
+        with patch.object(checker, "public_raw", probe):
+            code, result = checker.probe_source(
+                SOURCE.replace(b"item.title", b"item.key"), time.monotonic() + 10
+            )
+        self.assertEqual((code, result["passed"]), (0, 2))
+        self.assertEqual(self.file.read_bytes(), SOURCE)
+
+    def test_reports_close_before_repair_and_independent_acceptance(self):
+        try:
+            from infinicoder.runtime.native_agent import NativeAgent
+        except ModuleNotFoundError as exc:
+            self.skipTest(str(exc))
+        from infinicoder.runtime.native_run import NativeRunCore
+
+        request = self.request
+        checker = request.acceptance_adapter
+
+        def probe(data, deadline):
+            lifecycle = request.state_dir / "public-reports" / "lifecycle.json"
+            self.assertTrue(json.loads(lifecycle.read_bytes())["closed"])
+            return checker.probe_source(data, deadline)
+
+        request = replace(request, analogy_repair=AnalogyRepair("impl.py", probe))
+        with patch.object(NativeAgent, "run", return_value={"exit_status": "Submitted"}):
+            outcome = NativeRunCore().run(request)
+        self.assertTrue(outcome.success, outcome)
+        self.assertEqual(outcome.native_result["analogy_repair"]["status"], "delivered")
+        self.assertEqual(outcome.agent_calls, 0)

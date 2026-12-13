@@ -30,6 +30,13 @@ PUBLIC_TESTS_PATH = "/tmp/ic-public-tests.py"
 PUBLIC_SOCKET_PATH = "/tmp/ic-public-check.sock"
 
 
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field in public report")
+    return result
+
+
 class CandidateCpuExecution(CpuExecution):
     def __init__(
         self, scratch, state, *, task_environment="command-private", python_environment=None
@@ -287,12 +294,13 @@ class CandidateScriptAcceptance(ScriptAcceptance):
         with tempfile.TemporaryDirectory(dir=self.state) as folder:
             trial = Path(folder) / "trial.py"
             trial.write_bytes(source)
+            trial.chmod(target.stat().st_mode & 0o777)
             overlay = (trial, "/workspace/" + target.relative_to(self.workspace).as_posix())
             cutoff = min(deadline, time.monotonic() + self.public_timeout)
             result = self._execute(cutoff, overlay=overlay)["process"]
         if result["timed_out"] or result["truncated"]:
             raise ValueError("incomplete public report")
-        return result["exit_code"], json.loads(result["output"])
+        return result["exit_code"], json.loads(result["output"], object_pairs_hook=_unique_fields)
 
     def _execute(self, deadline, *, overlay=None):
         frozen = self.state / "caller-public-check.py"
@@ -314,6 +322,10 @@ class CandidateScriptAcceptance(ScriptAcceptance):
             if overlay is not None:
                 trial, target = overlay
                 argv[-len(command) : -len(command)] = [
+                    # -B prevents writes but still permits stale workspace bytecode.
+                    "--setenv",
+                    "PYTHONPYCACHEPREFIX",
+                    "/tmp/empty-pycache",
                     "--remount-ro",
                     "/workspace",
                     "--ro-bind",
@@ -323,15 +335,20 @@ class CandidateScriptAcceptance(ScriptAcceptance):
             argv[-len(command) : -len(command)] = ["--ro-bind", str(frozen), PUBLIC_TESTS_PATH]
         else:
             argv = self.execution.builder(self.workspace, command)
+        stderr = bytearray() if overlay is not None else None
         result = run_process(
             argv,
             self.workspace,
             timeout=max(0, deadline - time.monotonic()),
             max_output=4 * 1024**2 if self.feedback == "reports" else 16000,
             spool_cap=4 * 1024**2,
+            stderr_tail=stderr,
         )
+        process = vars(result).copy()
+        if stderr:
+            process["stderr_tail"] = stderr.decode("utf-8", errors="replace")
         return dict(
-            process=result.__dict__,
+            process=process,
             summary=parse_test_summary(result.output),
             public_script_sha256=hashlib.sha256(self.public_raw).hexdigest(),
             independent_final_used=False,
