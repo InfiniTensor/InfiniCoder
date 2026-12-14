@@ -50,3 +50,17 @@ class WindowTest(unittest.TestCase):
         self.prefix[1]["content"] = "a" * 1000
         with self.assertRaises(MemoryCapacityError):
             self.window(self.prefix + turn("foo", "x" * 500))
+
+    def test_listing_dates_do_not_change_model_input(self):
+        line = "drwxr-xr-x 2 user user 48 Dec 13 16:32 Jan 12 09:35 logs\n"
+        original = self.prefix + turn("ls -la", line)
+        later = self.prefix + turn("ls -la", line.replace("Dec 13 16:32", "May  1  2023"))
+        projected = self.window(original)[-1]["content"]
+        self.assertEqual(projected, self.window(later)[-1]["content"])
+        self.assertIn("Jan 12 09:35 logs", projected)
+        self.assertEqual(original[-1]["content"], line)
+        for command in ("cat output", "ls -lt", "ls -la | head", "ls -la --full-time"):
+            packet = self.prefix + turn(command, line)
+            self.assertIs(self.window(packet), packet)
+        self.prefix[1]["content"] = "Inspect file timestamps"
+        self.assertIs(self.window(original), original)

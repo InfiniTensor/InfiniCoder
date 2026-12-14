@@ -1,8 +1,43 @@
 """Bound ordinary Native requests without modifying the recorded trajectory."""
 
+import re
 import time
 
 from infinicoder.memory.native_memory import MemoryCapacityError
+
+
+_LIST = re.compile(r"ls[ \t]+-(?:la?|al|lA|Al)(?:[ \t]+[\w./][\w./-]*)?")
+_STAMP = re.compile(
+    r"^([d\-l][rwxstST\-]{9}[.+]?\s+\d+\s+\S+\s+\S+\s+\d+\s+)"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d{1,2} +"
+    r"(?:\d{2}:\d{2}|\d{4})(?= )",
+    re.MULTILINE,
+)
+_TIME_TASK = re.compile(
+    r"\b(?:mtime|atime|ctime|timestamps?|dates?|newest|oldest|modified time|modification time)\b"
+    r"|时间戳|修改时间|日期|最新文件|最旧文件",
+    re.IGNORECASE,
+)
+
+
+def stable_listings(messages, start):
+    """Hide incidental checkout dates only in the view of plain directory listings."""
+    if _TIME_TASK.search(messages[1]["content"]):
+        return messages
+    view = messages
+    for i in range(start + 1, len(messages)):
+        item = messages[i]
+        if item["role"] != "user" or item.get("extra", {}).get("returncode") != 0:
+            continue
+        actions = messages[i - 1].get("extra", {}).get("actions", ())
+        if len(actions) != 1 or not _LIST.fullmatch(actions[0].get("command", "").strip()):
+            continue
+        content, count = _STAMP.subn(r"\1[mtime]", item["content"])
+        if count:
+            if view is messages:
+                view = messages.copy()
+            view[i] = dict(item, content=content)
+    return view
 
 
 def _excerpt(text, size):
@@ -41,6 +76,7 @@ class NativeWindow:
         self.deadline = deadline
         self.start = 2
         self.compressions = 0
+        self.normalized_queries = 0
 
     def _fits(self, packet):
         count = self.counter(self.prepare(packet), self.deadline - time.monotonic())
@@ -51,8 +87,11 @@ class NativeWindow:
     def __call__(self, messages):
         if len(messages) <= 2:
             return messages  # Initial contract is indivisible. The relay checks it.
-        prefix = messages[:2]
         start = self.start
+        view = stable_listings(messages, start)
+        self.normalized_queries += int(view is not messages)
+        messages = view
+        prefix = messages[:2]
         if start == 2 and self._fits(messages):
             return messages
         self.compressions += 1

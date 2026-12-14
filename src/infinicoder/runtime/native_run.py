@@ -393,6 +393,8 @@ class NativeRunCore:
                 agent.save(trajectory)
                 if agent.window is not None and agent.window.compressions:
                     result = dict(result, compacted_queries=agent.window.compressions)
+                if agent.window is not None and agent.window.normalized_queries:
+                    result = dict(result, normalized_queries=agent.window.normalized_queries)
         if search is not None:
             result = dict(result, analogy_repair=search)
         if not interrupted:

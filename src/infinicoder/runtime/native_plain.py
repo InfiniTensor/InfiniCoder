@@ -1,7 +1,7 @@
-"""Silent canonical observation around the unchanged native SDK input.
+"""Observe canonical Native history before any model-facing projection.
 
-No source packet, tool advertisement, history compression or automatic check
-is installed. Subclasses may dispatch explicit operations at before_query;
+Plain runs use a bounded history window. Subclasses may opt in when they
+do not own working memory. They may dispatch operations at before_query;
 project and tokenizer preparation remain free of execution side effects.
 """
 
@@ -24,6 +24,8 @@ class NativePlainObserver(NativeEpisodeMemory):
             reserve=0,
         )
         self.public_operation = None
+        self.use_plain_window = type(self) is NativePlainObserver
+        self.plain_window = None
 
     def validate(self, request):
         # Whole-repository tasks can have no caller-declared observation set.
@@ -36,6 +38,12 @@ class NativePlainObserver(NativeEpisodeMemory):
     @contextmanager
     def bind(self, request, model, environment, deadline):
         with super().bind(request, model, environment, deadline):
+            if self.use_plain_window:
+                from infinicoder.memory.native_window import NativeWindow
+
+                self.plain_window = NativeWindow(
+                    self.count_messages, self.prepare, self.limit, deadline
+                )
             query = model.query
 
             def boundary(messages, **kwargs):
@@ -59,6 +67,13 @@ class NativePlainObserver(NativeEpisodeMemory):
             observed_paths=self.paths,
             source_coverage="Declared paths only;empty means unknown",
         )
+        if self.plain_window is not None:
+            value.update(
+                projection="Token-bounded plain history",
+                automatic_compression=bool(self.plain_window.compressions),
+                compacted_queries=self.plain_window.compressions,
+                normalized_queries=self.plain_window.normalized_queries,
+            )
         working = getattr(self, "working_memory", None)
         if working is not None:
             value.update(
@@ -84,21 +99,21 @@ class NativePlainObserver(NativeEpisodeMemory):
 
     def project(self, messages):
         prepared = self._sync(messages)
-        # Record the observation without preparing a second input or spending
-        # tokenizer requests. The original SDK performs its normal preparation.
+        packet = self.plain_window(messages) if self.plain_window is not None else messages
+        changed = packet is not messages
         with self.index.db:
             self.index.db.execute(
                 "INSERT INTO native_projections(messages,accounting) VALUES(?,?)",
                 (
-                    _json(prepared),
+                    _json(self.prepare(packet) if changed else prepared),
                     _json(
                         dict(
                             status="plain_native",
-                            input_changed=False,
+                            input_changed=changed,
                             original_messages=len(prepared),
                             automatic_operations=0,
                         )
                     ),
                 ),
             )
-        return messages
+        return packet
