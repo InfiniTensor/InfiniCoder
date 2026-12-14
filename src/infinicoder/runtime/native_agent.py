@@ -182,14 +182,34 @@ class NativeAgent:
     def execute_actions(self, message: dict) -> list[dict]:
         """Execute actions in message, add observation messages, return them."""
         outputs = []
+        event = None
         for action in message.get("extra", {}).get("actions", []):
             output = self.env.execute(action)
             outputs.append(output)
             if self.progress is not None:
-                self.progress.observe(action, output)
-        return self.add_messages(
+                event = self.progress.observe(action, output)
+        observations = self.add_messages(
             *self.model.format_observation_messages(message, outputs, self.get_template_vars())
         )
+        if event:
+            if event["stop"]:
+                self.add_messages(
+                    dict(
+                        role="exit",
+                        content="NoProgress",
+                        extra=dict(exit_status="NoProgress", submission="", progress=event),
+                    )
+                )
+            else:
+                reason = (
+                    "The file already contains the same bytes."
+                    if event["reason"] == "identical_write"
+                    else "The temporary diagnostic keeps failing during setup."
+                )
+                observations[-1]["content"] += (
+                    "\n" + reason + " Try a different check or submit the current edit."
+                )
+        return observations
 
     def serialize(self, *extra_dicts) -> dict:
         """Serialize agent state to a json-compatible nested dictionary for saving."""

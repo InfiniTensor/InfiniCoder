@@ -192,11 +192,18 @@ class NativeRunCore:
                             request.model_profile.input_budget(),
                             deadline,
                         )
+                    from infinicoder.runtime.native_progress import NativeProgress
+
+                    progress = publication
+                    if request.context_adapter is None or getattr(
+                        request.context_adapter, "use_plain_window", False
+                    ):
+                        progress = NativeProgress(request.workspace, publication)
                     agent = NativeAgent(
                         model,
                         environment,
                         window=window,
-                        progress=publication,
+                        progress=progress,
                         **(
                             config["agent"]
                             | dict(
@@ -406,6 +413,8 @@ class NativeRunCore:
             # that has no ordinary exit message. Never run another model step.
             if agent is not None:
                 agent.save(trajectory)
+                if isinstance(agent.progress, NativeProgress) and agent.progress.events:
+                    result = dict(result, progress_events=agent.progress.events)
                 if agent.window is not None and agent.window.compressions:
                     result = dict(result, compacted_queries=agent.window.compressions)
                 if agent.window is not None and agent.window.normalized_queries:
