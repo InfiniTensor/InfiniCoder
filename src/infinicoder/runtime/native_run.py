@@ -406,7 +406,7 @@ class NativeRunCore:
             if coding and isinstance(exc, ProviderError):
                 if exc.category == "context_overflow":
                     recovery = "context_overflow"
-                elif exc.status in (408, 504):
+                elif exc.status in (408, 504) or exc.category == "request_timeout":
                     recovery = "request_timeout"
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status=type(exc).__name__, submission="")

@@ -76,6 +76,26 @@ class InfiniLMTests(unittest.TestCase):
             )
         )
 
+    def test_request_timeout_is_distinct_from_connection_loss(self):
+        from urllib.error import URLError
+
+        from infinicoder.models.model_client import ProviderError
+
+        model = self.model("http://127.0.0.1:1/v1")
+        for failure, category in (
+            (TimeoutError(), "request_timeout"),
+            (URLError(TimeoutError()), "request_timeout"),
+            (ConnectionResetError(), "transport_or_response_error"),
+            (URLError("timeout"), "transport_or_response_error"),
+        ):
+            with patch(
+                "infinicoder.models.infinilm_client.open_request", side_effect=failure
+            ) as op:
+                with self.assertRaises(ProviderError) as error:
+                    model.query([])
+                self.assertEqual(error.exception.category, category)
+                op.assert_called_once()
+
     def test_text_request_usage_and_private_annotations(self):
         with service([(200, completion())]) as (base, calls):
             model = self.model(base)
