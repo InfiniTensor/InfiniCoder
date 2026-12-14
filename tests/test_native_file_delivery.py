@@ -1,0 +1,129 @@
+import tempfile
+from contextlib import contextmanager
+from dataclasses import replace
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from infinicoder.execution.native_delivery import FileDelivery
+from infinicoder.models.budget import ModelProfile
+from infinicoder.planning.task_contract import TaskSpec
+from infinicoder.runtime.agent_execution import CoreBudget, CoreRequest, FinalAcceptance
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.workspace = root / "project"
+        self.workspace.mkdir()
+        self.source = self.workspace / "api.py"
+        self.source.write_bytes(b"old")
+        (self.workspace / "test_user.py").write_bytes(b"user")
+        self.check = Mock()
+        request = CoreRequest(
+            TaskSpec("Fix api.py"),
+            self.workspace,
+            root / "state",
+            ModelProfile(16384, 4096),
+            CoreBudget(),
+            acceptance_adapter=self.check,
+            delivery_path="api.py",
+        )
+        self.delivery = FileDelivery(request, root / "private", time.monotonic() + 30)
+        draft = self.delivery.draft.workspace
+        (draft / "api.py").write_bytes(b"new")
+        (draft / "test_debug.py").write_bytes(b"temporary")
+        (draft / "test_user.py").unlink()
+
+    def test_only_clean_verified_bytes_reach_original(self):
+        def verify(request):
+            self.assertFalse((request.workspace / "test_debug.py").exists())
+            self.assertEqual((request.workspace / "test_user.py").read_bytes(), b"user")
+            self.assertEqual((request.workspace / "api.py").read_bytes(), b"new")
+            self.assertEqual(self.source.read_bytes(), b"old")
+            return FinalAcceptance(True, "external")
+
+        self.check.verify.side_effect = verify
+        result, receipt = self.delivery.verify()
+        self.assertTrue(result.passed and receipt["published"])
+        self.check.verify.assert_called_once()
+        self.assertEqual(self.source.read_bytes(), b"new")
+        self.assertFalse((self.workspace / "test_debug.py").exists())
+        self.assertEqual((self.workspace / "test_user.py").read_bytes(), b"user")
+
+    def test_rejected_candidate_is_private(self):
+        self.check.verify.return_value = FinalAcceptance(False, "external")
+        result, receipt = self.delivery.verify()
+        self.assertFalse(result.passed)
+        self.assertFalse(receipt["published"])
+        self.assertEqual(self.source.read_bytes(), b"old")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
+    def test_submission_through_native_loop(self):
+        from infinicoder.app.native_api import run_native
+        from infinicoder.execution.native_sandbox import NativeSandboxExecution
+        from infinicoder.runtime.agent_execution import ModelBinding
+        from infinicoder.runtime.native_environment import NativeEnvironment
+
+        class Adapter:
+            identity = "local-test"
+
+            def validate(self, request):
+                pass
+
+            @contextmanager
+            def open(self, request, deadline):
+                yield ModelBinding("example", {"api_base": "http://127.0.0.1:1/v1"}, "test-ledger")
+
+            @contextmanager
+            def public_command(self, request, deadline):
+                yield "check"
+
+            def verify(self, request):
+                root = request.workspace
+                clean = (root / "api.py").read_bytes() == b"new" and not (root / "x.py").exists()
+                return FinalAcceptance(clean, "verified")
+
+        class Execution(NativeSandboxExecution):
+            @contextmanager
+            def open(self, request, deadline):
+                class Environment(NativeEnvironment):
+                    def execute(self, action, **kwargs):
+                        (request.workspace / "x.py").touch()
+                        (request.workspace / "api.py").write_bytes(b"new")
+                        self._check_finished(
+                            dict(output="COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", returncode=0)
+                        )
+
+                yield Environment()
+
+        request = replace(
+            self.delivery.request,
+            execution_adapter=Execution(lambda *_: [], self.workspace.parent / "scratch"),
+            transport_adapter=Adapter(),
+            acceptance_adapter=Adapter(),
+        )
+        response = dict(role="assistant", content="done", extra=dict(actions=[{}]))
+        with patch(
+            "infinicoder.models.infinilm_client.InfiniLMTextModel.query", return_value=response
+        ):
+            outcome = run_native(request)
+        self.assertTrue(outcome.success, outcome)
+        self.assertEqual(outcome.agent_calls, 1)
+        self.assertEqual(self.source.read_bytes(), b"new")
+        self.assertFalse((self.workspace / "x.py").exists())
+
+    def test_dependency_change_invalidates_verdict(self):
+        def concurrent(request):
+            (self.workspace / "test_user.py").write_bytes(b"edit")
+            return FinalAcceptance(True, "external")
+
+        self.check.verify.side_effect = concurrent
+        with self.assertRaisesRegex(ValueError, "workspace changed"):
+            self.delivery.verify()
+        self.assertEqual(self.source.read_bytes(), b"old")
+        self.assertEqual((self.workspace / "test_user.py").read_bytes(), b"edit")

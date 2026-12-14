@@ -37,6 +37,10 @@ def main(argv=None):
         help="Native: try one-file Python repairs with an isolated public JSON case checker",
     )
     parser.add_argument("--implementation-path", action="append", default=[])
+    parser.add_argument(
+        "--delivery-path",
+        help="Native: publish only this existing source file after independent acceptance",
+    )
     parser.add_argument("--plan-path", action="append", default=[])
     parser.add_argument(
         "--check-script", type=Path, help="Independent final script, outside workspace"
@@ -74,6 +78,7 @@ def main(argv=None):
             args.planning,
             not args.baseline,
             verify_analogies=args.verify_analogies,
+            delivery_path=args.delivery_path,
         )
         budget = CoreBudget(args.max_calls, args.seconds, args.request_timeout)
         readable = tuple(dict.fromkeys((*args.implementation_path, *args.source_path)))

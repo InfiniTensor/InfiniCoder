@@ -21,6 +21,7 @@ class SolvePolicy:
     planning: str = "auto"
     enhancements: bool = True
     verify_analogies: bool = False
+    delivery_path: str | None = None
 
     def __post_init__(self):
         choices = dict(
@@ -99,6 +100,16 @@ def inspect_task(
     ):
         raise UnsupportedCore("Native cannot preserve these TaskSpec fields; select Runtime")
     scoped = bool(spec.allowed_paths)
+    if policy.delivery_path is not None:
+        from infinicoder.execution.native_delivery import source_bytes
+
+        if (
+            policy.backend != "native"
+            or scoped
+            or any(path != policy.delivery_path for path in (*watched, *spec.required_artifacts))
+        ):
+            raise UnsupportedCore("delivery requires a single unscoped Native target")
+        source_bytes(workspace, policy.delivery_path)
     if scoped and policy.verify_analogies:
         raise UnsupportedCore("source analogies do not support scoped Native execution")
     if policy.backend == "native" and any(not p.endswith("/") for p in spec.allowed_paths):
@@ -378,13 +389,29 @@ def solve(
                     planning=policy.planning,
                 ),
             )
-        request = create_cpu_request(spec, workspace, state_dir, **options)
-        if policy.verify_analogies:
-            from infinicoder.search.analogy_repair import AnalogyRepair
+        observer = None
 
+        def build_request(root):
+            nonlocal observer
+            current = create_cpu_request(spec, root, state_dir, **options)
+            observer = current.context_adapter
+            if policy.verify_analogies:
+                from infinicoder.search.analogy_repair import AnalogyRepair
+
+                current = replace(
+                    current,
+                    analogy_repair=AnalogyRepair(
+                        watched[0], current.acceptance_adapter.probe_source
+                    ),
+                )
+            return current
+
+        request = build_request(workspace)
+        if policy.delivery_path is not None:
             request = replace(
                 request,
-                analogy_repair=AnalogyRepair(watched[0], request.acceptance_adapter.probe_source),
+                delivery_path=policy.delivery_path,
+                draft_factory=build_request,
             )
         execution = getattr(request.execution_adapter, "execution", request.execution_adapter)
         runtime_path = execution.runtime
@@ -420,7 +447,6 @@ def solve(
                 activated=outcome.final_acceptance is not None,
                 outcome="passed" if outcome.success else "failed_or_not_run",
             )
-            observer = request.context_adapter
             for name, records in (
                 ("source_memory", getattr(observer, "records", ())),
                 ("task_memory", getattr(getattr(observer, "working_memory", None), "records", ())),

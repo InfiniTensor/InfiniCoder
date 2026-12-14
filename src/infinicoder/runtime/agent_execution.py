@@ -320,6 +320,8 @@ class CoreRequest:
     candidate_search: Any = None
     implementation_proposal: Any = None
     analogy_repair: Any = None
+    delivery_path: str | None = None
+    draft_factory: Any = None
 
 
 @dataclass(frozen=True)
@@ -345,6 +347,38 @@ def validate_native_request(request):
     if request.resume or request.pause_required:
         raise UnsupportedCore("native core is one-shot; use Runtime for pause/resume")
     spec = request.spec
+    if request.draft_factory is not None and (
+        request.delivery_path is None or not callable(request.draft_factory)
+    ):
+        raise UnsupportedCore("a draft factory requires a delivery path")
+    if request.delivery_path is not None:
+        from infinicoder.execution.native_delivery import source_bytes
+        from infinicoder.execution.native_sandbox import NativeSandboxExecution
+
+        if (
+            not isinstance(request.execution_adapter, NativeSandboxExecution)
+            or spec.allowed_paths
+            or request.draft_factory is None
+            and (
+                request.context_adapter is not None
+                or request.planning_adapter is not None
+                or request.analogy_repair is not None
+                or hasattr(request.acceptance_adapter, "workspace")
+            )
+            or any(path != request.delivery_path for path in spec.required_artifacts)
+            or any(
+                item is not None
+                for item in (
+                    request.implementation_proposal,
+                    request.candidate_search,
+                    request.repair_adapter,
+                )
+            )
+            or request.analogy_repair is not None
+            and getattr(request.analogy_repair, "path", None) != request.delivery_path
+        ):
+            raise UnsupportedCore("single-file delivery requires a compatible Native sandbox")
+        source_bytes(request.workspace, request.delivery_path)
     if (
         spec.milestones
         or spec.amendments

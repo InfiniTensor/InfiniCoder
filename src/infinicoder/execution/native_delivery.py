@@ -1,0 +1,91 @@
+"""Separate exploratory writes from one explicitly declared source deliverable."""
+
+from dataclasses import replace
+from pathlib import Path
+
+from infinicoder.execution.workspace_tools import Workspace, sha256
+from infinicoder.runtime.agent_execution import (
+    FinalAcceptance,
+    UnsupportedCore,
+    validate_native_request,
+    validate_observation_path,
+)
+from infinicoder.verification.verification import Snapshot
+
+
+def source_bytes(root, path):
+    validate_observation_path(path)
+    file = Workspace(root).path(path, write=True)
+    if not file.is_file() or file.stat().st_nlink != 1 or file.stat().st_size > 1_000_000:
+        raise UnsupportedCore("delivery requires an existing unlinked source file up to 1 MB")
+    data = file.read_bytes()
+    if b"\0" in data:
+        raise UnsupportedCore("binary delivery is unsupported")
+    data.decode("utf-8")
+    return data
+
+
+class FileDelivery:
+    """The verifier sees a clean checkout with only the tested source replaced."""
+
+    def __init__(self, request, directory, deadline):
+        self.request = request
+        self.directory = Path(directory)
+        self.path = request.delivery_path
+        self.origin = Workspace(request.workspace, [self.path], preserve_mode=True)
+        self.before = source_bytes(request.workspace, self.path)
+        self.revision = self.origin.revision(deadline=deadline)
+        work = Snapshot(request.workspace, self.directory / "draft").dir
+        if source_bytes(work, self.path) != self.before:
+            raise ValueError("source changed during checkout")
+        self.draft = replace(request, workspace=work, delivery_path=None, draft_factory=None)
+        if request.draft_factory is not None:
+            # Memory, public probes and the sandbox must all bind the same checkout.
+            draft = request.draft_factory(work)
+            if (
+                draft.workspace != work
+                or draft.state_dir != request.state_dir
+                or draft.spec != request.spec
+                or draft.budget != request.budget
+                or draft.model_profile != request.model_profile
+                or draft.delivery_path is not None
+            ):
+                raise UnsupportedCore("draft changed the original run contract")
+            validate_native_request(draft)
+            for key in ("raw", "public_raw"):
+                if getattr(request.acceptance_adapter, key, None) != getattr(
+                    draft.acceptance_adapter, key, None
+                ):
+                    raise UnsupportedCore("checker changed during checkout")
+            self.draft = draft
+
+    def _check_origin(self):
+        if (
+            self.origin.revision() != self.revision
+            or source_bytes(self.request.workspace, self.path) != self.before
+        ):
+            raise ValueError("workspace changed during isolated execution")
+
+    def verify(self):
+        self._check_origin()
+        data = source_bytes(self.draft.workspace, self.path)
+        clean = Snapshot(self.request.workspace, self.directory / "delivery")
+        target = Workspace(clean.dir, [self.path], preserve_mode=True)
+        digest = sha256(self.before)
+        if data != self.before:
+            target.replace_source(self.path, digest, data)
+        revision = clean.revision()
+        final = self.request.acceptance_adapter.verify(replace(self.request, workspace=clean.dir))
+        if not isinstance(final, FinalAcceptance) or type(final.passed) is not bool:
+            raise TypeError("independent final verdict required")
+        if clean.revision() != revision or source_bytes(clean.dir, self.path) != data:
+            raise ValueError("delivery changed during verification")
+        self._check_origin()
+        if final.passed and data != self.before:
+            self.origin.replace_source(self.path, digest, data)
+        return final, dict(
+            path=self.path,
+            before=digest,
+            candidate=sha256(data),
+            published=final.passed and data != self.before,
+        )

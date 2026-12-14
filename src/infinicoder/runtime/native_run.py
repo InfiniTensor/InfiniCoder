@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import signal
 import sys
+import tempfile
 import threading
 import time
 
@@ -120,6 +121,15 @@ class NativeRunCore:
         with marker.open("x", encoding="utf-8") as stream:
             json.dump(dict(status="started", backend=NATIVE_CORE), stream)
         deadline = time.monotonic() + request.budget.wall_seconds
+        if request.delivery_path is not None:
+            from infinicoder.execution.native_delivery import FileDelivery
+
+            with tempfile.TemporaryDirectory(dir=state.parent, prefix="ic-delivery-") as folder:
+                delivery = FileDelivery(request, folder, deadline)
+                return self._run(delivery.draft, state, marker, deadline, scope_adapter, delivery)
+        return self._run(request, state, marker, deadline, scope_adapter, None)
+
+    def _run(self, request, state, marker, deadline, scope_adapter, publication):
         from infinicoder.runtime.native_agent import NativeAgent
         from infinicoder.models.infinilm_client import InfiniLMTextModel, default_config
 
@@ -390,7 +400,13 @@ class NativeRunCore:
                 verify_scope = scope_adapter.verify_scope if scope_adapter is not None else None
                 if callable(verify_scope):
                     verify_scope(request)
-                final = request.acceptance_adapter.verify(request)
+                if publication is None:
+                    final = request.acceptance_adapter.verify(request)
+                elif coding_complete and error is None:
+                    final, receipt = publication.verify()
+                    result = dict(result, delivery=receipt)
+                else:
+                    raise ValueError("isolated run interrupted before delivery")
                 if not isinstance(final, FinalAcceptance):
                     raise TypeError("independent verifier must return FinalAcceptance")
                 if callable(verify_scope):
@@ -429,7 +445,9 @@ class NativeRunCore:
         outcome = CoreOutcome(
             backend=NATIVE_CORE,
             exit_reason=result.get("exit_status", "Unknown"),
-            candidate_ref=str(Path(request.workspace).resolve()),
+            candidate_ref=str(
+                Path(publication.request.workspace if publication else request.workspace).resolve()
+            ),
             native_trajectory_ref=str(trajectory),
             usage_ledger_ref=ledger_ref,
             native_result=result,

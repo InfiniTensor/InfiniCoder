@@ -346,6 +346,16 @@ class Workspace:
             raise ValueError("Edit too large")
         return self._atomic_replace(p, encoded, expected_hash, actual, deadline=deadline)
 
+    def replace_source(self, path, expected_hash, data):
+        """Publish verified source bytes, retaining the caller's version guard."""
+        p = self.path(path, write=True)
+        if not p.is_file() or p.stat().st_nlink != 1 or len(data) > 1_000_000:
+            raise ValueError("expected an existing unlinked source and a bounded replacement")
+        actual = sha256(p.read_bytes())
+        if actual != expected_hash:
+            raise ValueError("Concurrent edit conflict")
+        return self._atomic_replace(p, data, expected_hash, actual)
+
     def _atomic_replace(self, p, encoded, expected_hash, actual, *, deadline=None):
         if self.validate_python:
             from infinicoder.analysis.syntax_edits import preflight
