@@ -55,6 +55,19 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse((self.workspace / "test_debug.py").exists())
         self.assertEqual((self.workspace / "test_user.py").read_bytes(), b"user")
 
+    def test_delivery_target_is_also_the_observed_implementation(self):
+        from infinicoder.app.task_solver import SolvePolicy, inspect_task
+        from infinicoder.runtime.agent_execution import UnsupportedCore
+
+        policy = SolvePolicy(backend="native", delivery_path="api.py")
+        spec = self.delivery.request.spec
+        report = inspect_task(spec, self.workspace, policy=policy)
+        self.assertEqual(report["source_paths"], ["api.py"])
+        with self.assertRaises(UnsupportedCore):
+            inspect_task(spec, self.workspace, policy=policy, implementation_paths=["other.py"])
+        with self.assertRaises(ValueError):
+            SolvePolicy(backend="native", delivery_path="../api.py")
+
     def test_rejected_candidate_is_private(self):
         self.check.verify.return_value = FinalAcceptance(False, "external")
         result, receipt = self.delivery.verify()

@@ -37,6 +37,12 @@ class SolvePolicy:
             raise ValueError("enhancements must be boolean")
         if type(self.verify_analogies) is not bool:
             raise ValueError("verify_analogies must be boolean")
+        if self.delivery_path is not None:
+            from infinicoder.runtime.agent_execution import validate_observation_path
+
+            validate_observation_path(self.delivery_path)
+            if self.backend != "native":
+                raise UnsupportedCore("single-file delivery requires Native")
         if self.verify_analogies and (self.backend != "native" or not self.enhancements):
             raise UnsupportedCore("source analogies require Native enhancements")
         if self.backend == "runtime" and (
@@ -65,6 +71,13 @@ MODULES = {
 }
 
 
+def _implementation_paths(paths, policy):
+    watched = tuple(dict.fromkeys(paths))
+    if not watched and policy.delivery_path is not None:
+        return (policy.delivery_path,)
+    return watched
+
+
 def inspect_task(
     spec,
     workspace,
@@ -85,7 +98,7 @@ def inspect_task(
         raise TypeError("SolvePolicy required")
     validate_task_spec(spec)
     budget = budget or CoreBudget(30, 600, 180)
-    watched = tuple(dict.fromkeys(implementation_paths))
+    watched = _implementation_paths(implementation_paths, policy)
     source_paths = tuple(dict.fromkeys((*watched, *source_paths)))
     route = route_task(spec, workspace, policy.domain)
     if policy.backend == "native" and any(
@@ -103,11 +116,8 @@ def inspect_task(
     if policy.delivery_path is not None:
         from infinicoder.execution.native_delivery import source_bytes
 
-        if (
-            policy.backend != "native"
-            or scoped
-            or any(path != policy.delivery_path for path in (*watched, *spec.required_artifacts))
-        ):
+        targets = (*watched, *plan_paths, *spec.required_artifacts)
+        if scoped or any(path != policy.delivery_path for path in targets):
             raise UnsupportedCore("delivery requires a single unscoped Native target")
         source_bytes(workspace, policy.delivery_path)
     if scoped and policy.verify_analogies:
@@ -325,7 +335,7 @@ def solve(
         raise UnsupportedCore(
             "Runtime uses TaskSpec scope and its index; Native source path declarations are not consumed"
         )
-    watched = tuple(dict.fromkeys(implementation_paths))
+    watched = _implementation_paths(implementation_paths, policy)
     readable = tuple(dict.fromkeys((*watched, *source_paths)))
     report = inspect_task(
         spec,
