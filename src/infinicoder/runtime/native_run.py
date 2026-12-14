@@ -166,9 +166,21 @@ class NativeRunCore:
                     else nullcontext()
                 )
                 with delivery, request.execution_adapter.open(request, deadline) as environment:
+                    window = None
+                    counter = getattr(request.transport_adapter, "counter", None)
+                    if request.context_adapter is None and callable(counter):
+                        from infinicoder.memory.native_window import NativeWindow
+
+                        window = NativeWindow(
+                            counter,
+                            model._prepare_messages_for_api,
+                            request.model_profile.input_budget(),
+                            deadline,
+                        )
                     agent = NativeAgent(
                         model,
                         environment,
+                        window=window,
                         **(
                             config["agent"]
                             | dict(
@@ -369,6 +381,8 @@ class NativeRunCore:
             # that has no ordinary exit message. Never run another model step.
             if agent is not None:
                 agent.save(trajectory)
+                if agent.window is not None and agent.window.compressions:
+                    result = dict(result, compacted_queries=agent.window.compressions)
         if search is not None:
             result = dict(result, analogy_repair=search)
         if not interrupted:

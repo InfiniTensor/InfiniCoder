@@ -41,11 +41,14 @@ class AgentConfig(BaseModel):
 
 
 class NativeAgent:
-    def __init__(self, model: Any, env: Any, *, config_class: type = AgentConfig, **kwargs):
+    def __init__(
+        self, model: Any, env: Any, *, config_class: type = AgentConfig, window=None, **kwargs
+    ):
         """See the `AgentConfig` class for permitted keyword arguments."""
         self.config = config_class(**kwargs)
         self.messages: list[dict] = []
         self.model = model
+        self.window = window
         self.env = env
         self.extra_template_vars = {}
         self.logger = logging.getLogger("agent")
@@ -158,8 +161,9 @@ class NativeAgent:
                     "extra": {"exit_status": "TimeExceeded", "submission": ""},
                 }
             )
+        packet = self.window(self.messages) if self.window is not None else self.messages
         self.n_calls += 1
-        message = self.model.query(self.messages)
+        message = self.model.query(packet)
         self.cost += message.get("extra", {}).get("cost", 0.0)
         self.add_messages(message)
         return message
