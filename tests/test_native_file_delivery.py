@@ -99,13 +99,16 @@ class DeliveryTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
     def test_submission_through_native_loop(self):
-        self.run_delivery()
+        result = self.run_delivery().native_result
+        self.assertTrue(result["stall_monitor_bound"])
+        self.assertEqual(result["delivery_path"], "api.py")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
     def test_request_timeout_still_requires_final_verification(self):
         from infinicoder.models.model_client import ProviderError
 
         outcome = self.run_delivery(ProviderError(504, "http_error"))
+        self.assertTrue(outcome.native_result["loop_policy"]["detect_stalls"])
         self.assertEqual(outcome.native_result["delivery"]["recovery"], "request_timeout")
         self.assertEqual(outcome.exit_reason, "ProviderError")
 

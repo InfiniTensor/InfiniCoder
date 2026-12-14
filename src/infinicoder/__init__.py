@@ -99,6 +99,7 @@ _EXPORTS = {
     "NativeRepositoryMemory": "memory.native_memory",
     "NativeEpisodeMemory": "memory.native_episode_memory",
     "CoreRequest": "runtime.agent_execution",
+    "NativeLoopPolicy": "runtime.agent_execution",
     "CoreBudget": "runtime.agent_execution",
     "NativeTaskBinding": "runtime.agent_execution",
     "CallerPublicOperation": "runtime.agent_execution",

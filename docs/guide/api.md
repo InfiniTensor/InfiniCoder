@@ -77,4 +77,17 @@ Runtime 新增显式的隔离检查配方：同时传入 `public_check_script` �
 | 结果 | 详细 state dict | CoreOutcome，分别记录验收和执行退出 |
 | 验收 | 冻结检查器/外部 verifier | 调用方绑定的独立 final |
 
-二者通过已有执行分派工作，能力与合同不互换；不会静默丢字段或自动跨后端恢复。Native 还支持多种研究 profile，先查看 `infinicoder-native --help` 和各适配器输入合同。CPU 隔离不可用时不能回退到宿主 shell。
+二者通过已有执行分派工作，能力与合同不互换。Native 的其他运行模式见 `infinicoder-native --help`。CPU 隔离不可用时不能回退到宿主 shell。
+
+### Native 普通循环
+
+在低层 Python API 中，`CoreRequest.loop_policy` 接受 `NativeLoopPolicy`。
+`compact_history` 控制超长历史压缩，`normalize_listings` 控制普通目录列表中的时间戳替换，
+`detect_stalls` 控制对重复覆盖写入和临时诊断初始化失败的提醒与停止。三项默认开启。
+这些设置仅作用于普通循环及选用普通窗口的适配器。关闭压缩后，传输层仍拒绝超出上下文的请求。
+`native_result` 中的 `loop_policy` 记录配置，`plain_window_bound` 和 `stall_monitor_bound`
+记录实际接入状态。原始工具输出保留在轨迹中。
+
+单文件交付由 `delivery_path` 单独指定。它从任务总时限中预留 20%（最多 180 秒）用于终验和发布。
+请求超时或编码时限耗尽后，只有最近已完成动作对应的文件仍然一致，才可以尝试终验。
+主动取消不会发布。请用 `outcome.success` 判断独立验收结果，用 `exit_reason` 查看编码停止原因。

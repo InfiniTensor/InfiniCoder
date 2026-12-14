@@ -191,12 +191,14 @@ class NativeRunCore:
                             model._prepare_messages_for_api,
                             request.model_profile.input_budget(),
                             deadline,
+                            policy=request.loop_policy,
                         )
                     from infinicoder.runtime.native_progress import NativeProgress
 
                     progress = publication
-                    if request.context_adapter is None or getattr(
-                        request.context_adapter, "use_plain_window", False
+                    if request.loop_policy.detect_stalls and (
+                        request.context_adapter is None
+                        or getattr(request.context_adapter, "use_plain_window", False)
                     ):
                         progress = NativeProgress(request.workspace, publication)
                     agent = NativeAgent(
@@ -415,10 +417,18 @@ class NativeRunCore:
                 agent.save(trajectory)
                 if isinstance(agent.progress, NativeProgress) and agent.progress.events:
                     result = dict(result, progress_events=agent.progress.events)
-                if agent.window is not None and agent.window.compressions:
-                    result = dict(result, compacted_queries=agent.window.compressions)
-                if agent.window is not None and agent.window.normalized_queries:
-                    result = dict(result, normalized_queries=agent.window.normalized_queries)
+                window = agent.window or getattr(request.context_adapter, "plain_window", None)
+                if window is not None and window.compressions:
+                    result = dict(result, compacted_queries=window.compressions)
+                if window is not None and window.normalized_queries:
+                    result = dict(result, normalized_queries=window.normalized_queries)
+                result = dict(
+                    result,
+                    loop_policy=asdict(request.loop_policy),
+                    plain_window_bound=window is not None,
+                    stall_monitor_bound=isinstance(agent.progress, NativeProgress),
+                    delivery_path=publication.path if publication else None,
+                )
         if search is not None:
             result = dict(result, analogy_repair=search)
         if not interrupted:

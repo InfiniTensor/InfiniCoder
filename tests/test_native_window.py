@@ -4,6 +4,7 @@ import unittest
 
 from infinicoder.memory.native_memory import MemoryCapacityError
 from infinicoder.memory.native_window import NativeWindow
+from infinicoder.runtime.agent_execution import NativeLoopPolicy
 
 
 def count(packet, remaining):
@@ -50,6 +51,22 @@ class WindowTest(unittest.TestCase):
         self.prefix[1]["content"] = "a" * 1000
         with self.assertRaises(MemoryCapacityError):
             self.window(self.prefix + turn("foo", "x" * 500))
+
+    def test_projection_controls_are_independent(self):
+        listing = "-rw-r--r-- 1 user user 48 Dec 13 16:32 api.py\n"
+        messages = self.prefix + turn("cat a", "a" * 2000) + turn("ls -la", listing)
+        for compact in (False, True):
+            for normalize in (False, True):
+                policy = NativeLoopPolicy(compact_history=compact, normalize_listings=normalize)
+                window = NativeWindow(count, lambda p: p, 1024, time.monotonic() + 5, policy=policy)
+                packet = window(messages)
+                self.assertEqual("[mtime]" in packet[-1]["content"], normalize)
+                self.assertEqual(count(packet, 1) <= 1024, compact)
+                self.assertEqual(window.compressions, int(compact))
+                self.assertEqual(window.normalized_queries, int(normalize))
+                self.assertEqual(messages[-1]["content"], listing)
+        with self.assertRaises(TypeError):
+            NativeLoopPolicy(compact_history="false")
 
     def test_listing_dates_do_not_change_model_input(self):
         line = "drwxr-xr-x 2 user user 48 Dec 13 16:32 Jan 12 09:35 logs\n"

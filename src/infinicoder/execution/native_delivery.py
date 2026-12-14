@@ -63,7 +63,7 @@ class FileDelivery:
                     draft.acceptance_adapter, key, None
                 ):
                     raise UnsupportedCore("checker changed during checkout")
-            self.draft = draft
+            self.draft = replace(draft, loop_policy=request.loop_policy)
 
     def observe(self, action, output):
         """Only a completed action can supply a candidate for interrupted delivery."""

@@ -42,7 +42,11 @@ class NativePlainObserver(NativeEpisodeMemory):
                 from infinicoder.memory.native_window import NativeWindow
 
                 self.plain_window = NativeWindow(
-                    self.count_messages, self.prepare, self.limit, deadline
+                    self.count_messages,
+                    self.prepare,
+                    self.limit,
+                    deadline,
+                    policy=request.loop_policy,
                 )
             query = model.query
 
@@ -69,7 +73,11 @@ class NativePlainObserver(NativeEpisodeMemory):
         )
         if self.plain_window is not None:
             value.update(
-                projection="Token-bounded plain history",
+                projection=(
+                    "Token-bounded plain history"
+                    if self.plain_window.policy.compact_history
+                    else "Uncompressed plain history"
+                ),
                 automatic_compression=bool(self.plain_window.compressions),
                 compacted_queries=self.plain_window.compressions,
                 normalized_queries=self.plain_window.normalized_queries,

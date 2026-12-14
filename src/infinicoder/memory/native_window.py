@@ -4,6 +4,7 @@ import re
 import time
 
 from infinicoder.memory.native_memory import MemoryCapacityError
+from infinicoder.runtime.agent_execution import NativeLoopPolicy
 
 
 _LIST = re.compile(r"ls[ \t]+-(?:la?|al|lA|Al)(?:[ \t]+[\w./][\w./-]*)?")
@@ -69,7 +70,8 @@ def _evidence(messages):
 class NativeWindow:
     """Project only the plain text loop. Adapters retain their own context contracts."""
 
-    def __init__(self, counter, prepare, limit, deadline):
+    def __init__(self, counter, prepare, limit, deadline, *, policy=NativeLoopPolicy()):
+        self.policy = policy
         self.counter = counter
         self.prepare = prepare
         self.limit = limit
@@ -88,8 +90,10 @@ class NativeWindow:
         if len(messages) <= 2:
             return messages  # Initial contract is indivisible. The relay checks it.
         start = self.start
-        view = stable_listings(messages, start)
+        view = stable_listings(messages, start) if self.policy.normalize_listings else messages
         self.normalized_queries += int(view is not messages)
+        if not self.policy.compact_history:
+            return view
         messages = view
         prefix = messages[:2]
         if start == 2 and self._fits(messages):

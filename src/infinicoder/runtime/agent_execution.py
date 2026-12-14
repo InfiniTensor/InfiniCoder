@@ -303,6 +303,20 @@ class PublicTaskContext:
 
 
 @dataclass(frozen=True)
+class NativeLoopPolicy:
+    """Independent controls for the plain loop. Transport limits always apply."""
+
+    compact_history: bool = True
+    normalize_listings: bool = True
+    detect_stalls: bool = True
+
+    def __post_init__(self):
+        for name, enabled in vars(self).items():
+            if type(enabled) is not bool:
+                raise TypeError(f"{name} must be boolean")
+
+
+@dataclass(frozen=True)
 class CoreRequest:
     spec: TaskSpec
     workspace: Path
@@ -322,6 +336,7 @@ class CoreRequest:
     analogy_repair: Any = None
     delivery_path: str | None = None
     draft_factory: Any = None
+    loop_policy: NativeLoopPolicy = NativeLoopPolicy()
 
 
 @dataclass(frozen=True)
@@ -344,6 +359,8 @@ class CoreOutcome:
 
 def validate_native_request(request):
     validate_task_spec(request.spec)
+    if not isinstance(request.loop_policy, NativeLoopPolicy):
+        raise TypeError("NativeLoopPolicy required")
     if request.resume or request.pause_required:
         raise UnsupportedCore("native core is one-shot; use Runtime for pause/resume")
     spec = request.spec
