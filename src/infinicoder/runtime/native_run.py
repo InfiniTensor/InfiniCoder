@@ -12,6 +12,7 @@ import threading
 import time
 
 from infinicoder.execution.workspace_tools import ProcessCancelled
+from infinicoder.models.model_client import ProviderError
 from infinicoder.runtime.agent_execution import (
     CoreOutcome,
     FinalAcceptance,
@@ -126,7 +127,9 @@ class NativeRunCore:
 
             with tempfile.TemporaryDirectory(dir=state.parent, prefix="ic-delivery-") as folder:
                 delivery = FileDelivery(request, folder, deadline)
-                return self._run(delivery.draft, state, marker, deadline, scope_adapter, delivery)
+                return self._run(
+                    delivery.draft, state, marker, delivery.coding_deadline, scope_adapter, delivery
+                )
         return self._run(request, state, marker, deadline, scope_adapter, None)
 
     def _run(self, request, state, marker, deadline, scope_adapter, publication):
@@ -140,6 +143,8 @@ class NativeRunCore:
         result = {}
         search = None
         coding_complete = False
+        recovery = None
+        coding = False
         agent = None
         ledger_ref = ""
         auxiliary = None
@@ -191,6 +196,7 @@ class NativeRunCore:
                         model,
                         environment,
                         window=window,
+                        progress=publication,
                         **(
                             config["agent"]
                             | dict(
@@ -367,7 +373,9 @@ class NativeRunCore:
                                         soft_aspirations_not_established=receipt.soft_aspirations_not_established,
                                     )
                                 else:
+                                    coding = True
                                     result = agent.run(task)
+                                    coding = False
                                     coding_complete = True
                     # A disconnected public client may still have a running check.
                     # Leaving public_command joins those workers before any write.
@@ -377,6 +385,8 @@ class NativeRunCore:
                         else:
                             search = repair.run(request, deadline, original=original_source)
         except CoreDeadline as exc:
+            if coding:
+                recovery = "coding_deadline"
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="TaskDeadline", submission="")
         except (KeyboardInterrupt, ProcessCancelled) as exc:
@@ -384,6 +394,11 @@ class NativeRunCore:
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="Interrupted", submission="")
         except Exception as exc:
+            if coding and isinstance(exc, ProviderError):
+                if exc.category == "context_overflow":
+                    recovery = "context_overflow"
+                elif exc.status in (408, 504):
+                    recovery = "request_timeout"
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status=type(exc).__name__, submission="")
         finally:
@@ -404,8 +419,8 @@ class NativeRunCore:
                     verify_scope(request)
                 if publication is None:
                     final = request.acceptance_adapter.verify(request)
-                elif coding_complete and error is None:
-                    final, receipt = publication.verify()
+                elif (coding_complete and error is None) or recovery:
+                    final, receipt = publication.verify(recovery=recovery)
                     result = dict(result, delivery=receipt)
                 else:
                     raise ValueError("isolated run interrupted before delivery")

@@ -17,6 +17,7 @@ from infinicoder.runtime.native_protocol import (
     InterruptAgentFlow,
     LimitsExceeded,
     TimeExceeded,
+    UserInterruption,
 )
 from infinicoder.runtime.native_protocol import recursive_merge
 
@@ -42,13 +43,21 @@ class AgentConfig(BaseModel):
 
 class NativeAgent:
     def __init__(
-        self, model: Any, env: Any, *, config_class: type = AgentConfig, window=None, **kwargs
+        self,
+        model: Any,
+        env: Any,
+        *,
+        config_class: type = AgentConfig,
+        window=None,
+        progress=None,
+        **kwargs,
     ):
         """See the `AgentConfig` class for permitted keyword arguments."""
         self.config = config_class(**kwargs)
         self.messages: list[dict] = []
         self.model = model
         self.window = window
+        self.progress = progress
         self.env = env
         self.extra_template_vars = {}
         self.logger = logging.getLogger("agent")
@@ -128,6 +137,8 @@ class NativeAgent:
                     )
                 else:
                     self.add_messages(*e.messages)
+            except UserInterruption as e:
+                raise KeyboardInterrupt("agent cancelled") from e
             except InterruptAgentFlow as e:
                 self.add_messages(*e.messages)
             except Exception as e:
@@ -170,9 +181,12 @@ class NativeAgent:
 
     def execute_actions(self, message: dict) -> list[dict]:
         """Execute actions in message, add observation messages, return them."""
-        outputs = [
-            self.env.execute(action) for action in message.get("extra", {}).get("actions", [])
-        ]
+        outputs = []
+        for action in message.get("extra", {}).get("actions", []):
+            output = self.env.execute(action)
+            outputs.append(output)
+            if self.progress is not None:
+                self.progress.observe(action, output)
         return self.add_messages(
             *self.model.format_observation_messages(message, outputs, self.get_template_vars())
         )

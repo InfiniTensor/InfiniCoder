@@ -75,8 +75,45 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(receipt["published"])
         self.assertEqual(self.source.read_bytes(), b"old")
 
+    def test_recovery_never_publishes_stale_or_partial_edits(self):
+        draft = self.delivery.draft.workspace / "api.py"
+        self.delivery.observe({}, {"returncode": 0})
+        draft.write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "completed edit"):
+            self.delivery.verify(recovery="coding_deadline")
+        self.delivery.observe({}, {"returncode": -1, "exception_info": "timeout"})
+        with self.assertRaisesRegex(ValueError, "completed edit"):
+            self.delivery.verify(recovery="coding_deadline")
+        self.check.verify.assert_not_called()
+        self.assertEqual(self.source.read_bytes(), b"old")
+
+    def test_late_verdict_cannot_publish(self):
+        def late(request):
+            self.delivery.deadline = time.monotonic() - 1
+            return FinalAcceptance(True, "late")
+
+        self.check.verify.side_effect = late
+        with self.assertRaises(TimeoutError):
+            self.delivery.verify()
+        self.assertEqual(self.source.read_bytes(), b"old")
+
     @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
     def test_submission_through_native_loop(self):
+        self.run_delivery()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
+    def test_request_timeout_still_requires_final_verification(self):
+        from infinicoder.models.model_client import ProviderError
+
+        outcome = self.run_delivery(ProviderError(504, "http_error"))
+        self.assertEqual(outcome.native_result["delivery"]["recovery"], "request_timeout")
+        self.assertEqual(outcome.exit_reason, "ProviderError")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
+    def test_cancel_after_edit_does_not_publish(self):
+        self.run_delivery(KeyboardInterrupt(), cancelled=True)
+
+    def run_delivery(self, interruption=None, cancelled=False):
         from infinicoder.app.native_api import run_native
         from infinicoder.execution.native_sandbox import NativeSandboxExecution
         from infinicoder.runtime.agent_execution import ModelBinding
@@ -108,6 +145,8 @@ class DeliveryTests(unittest.TestCase):
                     def execute(self, action, **kwargs):
                         (request.workspace / "x.py").touch()
                         (request.workspace / "api.py").write_bytes(b"new")
+                        if interruption is not None:
+                            return dict(output="", returncode=0, exception_info="")
                         self._check_finished(
                             dict(output="COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", returncode=0)
                         )
@@ -120,15 +159,22 @@ class DeliveryTests(unittest.TestCase):
             transport_adapter=Adapter(),
             acceptance_adapter=Adapter(),
         )
-        response = dict(role="assistant", content="done", extra=dict(actions=[{}]))
+        response = dict(role="assistant", content="done", extra=dict(actions=[{"command": "edit"}]))
         with patch(
-            "infinicoder.models.infinilm_client.InfiniLMTextModel.query", return_value=response
+            "infinicoder.models.infinilm_client.InfiniLMTextModel.query",
+            side_effect=[response, interruption],
         ):
             outcome = run_native(request)
+        if cancelled:
+            self.assertEqual(outcome.exit_reason, "Interrupted")
+            self.assertIsNone(outcome.final_acceptance)
+            self.assertEqual(self.source.read_bytes(), b"old")
+            return
         self.assertTrue(outcome.success, outcome)
-        self.assertEqual(outcome.agent_calls, 1)
+        self.assertEqual(outcome.agent_calls, 1 + int(interruption is not None))
         self.assertEqual(self.source.read_bytes(), b"new")
         self.assertFalse((self.workspace / "x.py").exists())
+        return outcome
 
     def test_dependency_change_invalidates_verdict(self):
         def concurrent(request):
