@@ -201,14 +201,23 @@ class NativeAgent:
                     )
                 )
             else:
-                reason = (
-                    "The file already contains the same bytes."
-                    if event["reason"] == "identical_write"
-                    else "The temporary diagnostic keeps failing during setup."
-                )
-                observations[-1]["content"] += (
-                    "\n" + reason + " Try a different check or submit the current edit."
-                )
+                advice = {
+                    "identical_write": (
+                        "The file already contains these bytes. Do not rewrite it again. "
+                        "Run one small check comparing actual and expected values, "
+                        "then change only the failing expression or submit if correct."
+                    ),
+                    "probe_setup": (
+                        "The temporary diagnostic keeps failing during setup. "
+                        "Try a different check or submit the current edit."
+                    ),
+                    "repeated_observation": (
+                        "The same command returned the same result four times. "
+                        "Use a different approach or submit the current edit. Four more "
+                        "identical results without a workspace change will end this run."
+                    ),
+                }
+                observations[-1]["content"] += "\n" + advice[event["reason"]]
         return observations
 
     def serialize(self, *extra_dicts) -> dict:

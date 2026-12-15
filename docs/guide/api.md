@@ -83,7 +83,11 @@ Runtime 新增显式的隔离检查配方：同时传入 `public_check_script` �
 
 在低层 Python API 中，`CoreRequest.loop_policy` 接受 `NativeLoopPolicy`。
 `compact_history` 控制超长历史压缩，`normalize_listings` 控制普通目录列表中的时间戳替换，
-`detect_stalls` 控制对重复覆盖写入和临时诊断初始化失败的提醒与停止。三项默认开启。
+`detect_stalls` 控制对重复覆盖写入、诊断初始化失败和重复操作的检测。三项默认开启。
+当压缩和停滞检测同时开启时，连续两次输出截断会让下一次请求聚焦于近期操作。
+历史压缩后，相同命令连续四次返回相同退出码和输出时，普通循环对工作区取摘要并提醒模型。
+再连续四次得到相同结果且工作区摘要一致时，循环以 `NoProgress` 结束，仍由调用方独立验收。
+摘要无法取得时不会据此停止。外部状态和被忽略的缓存不在摘要内，需持续轮询时可关闭停滞检测。
 这些设置仅作用于普通循环及选用普通窗口的适配器。关闭压缩后，传输层仍拒绝超出上下文的请求。
 `native_result` 中的 `loop_policy` 记录配置，`plain_window_bound` 和 `stall_monitor_bound`
 记录实际接入状态。原始工具输出保留在轨迹中。

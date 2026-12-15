@@ -47,6 +47,26 @@ class WindowTest(unittest.TestCase):
         messages += turn("pwd", "here")
         self.assertEqual(self.window(messages)[-2], messages[-2])
 
+    def test_repeated_length_limit_refocuses_only_the_retry(self):
+        error = dict(
+            role="user",
+            content="truncated",
+            extra=dict(response=dict(choices=[dict(finish_reason="length")])),
+        )
+        previous = self.prefix + turn("ls", "listing") + turn("cat a", "body")
+        previous += turn("python check.py", "bad input", 1)
+        one = previous + [error]
+        self.assertIs(self.window(one), one)
+        history = one + [error]
+        original = copy.deepcopy(history)
+        packet = self.window(history)
+        self.assertEqual(self.window.format_retries, 1)
+        self.assertEqual(packet[:-1], self.prefix + previous[-4:])
+        self.assertIn("cut off", packet[-1]["content"])
+        self.assertEqual(history, original)
+        next_turn = history + turn("pwd", "/workspace")
+        self.assertIs(self.window(next_turn), next_turn)
+
     def test_never_shorten_task_for_feedback(self):
         self.prefix[1]["content"] = "a" * 1000
         with self.assertRaises(MemoryCapacityError):

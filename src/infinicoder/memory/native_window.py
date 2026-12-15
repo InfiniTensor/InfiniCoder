@@ -47,6 +47,26 @@ def _excerpt(text, size):
     return text[: size // 2] + "\n[... omitted ...]\n" + text[-(size // 2) :]
 
 
+def _truncated_action(item):
+    if item["role"] != "user":
+        return False
+    choices = (item.get("extra", {}).get("response") or {}).get("choices") or []
+    return bool(choices and choices[0].get("finish_reason") == "length")
+
+
+def _retry_view(messages, start):
+    """Refocus the last format retry without replaying partial model output."""
+    turns = [i for i in range(start, len(messages) - 2) if messages[i]["role"] == "assistant"]
+    first = turns[-2] if len(turns) >= 2 else start
+    note = _evidence(messages[2:first])
+    instruction = (
+        "Two replies were cut off. Neither action ran. Give one short action now. "
+        "Use a single focused command, with at most one sentence before the code block."
+    )
+    retry = dict(messages[-1], content=(note + "\n" + instruction).strip())
+    return messages[:2] + messages[first:-2] + [retry]
+
+
 def _evidence(messages):
     """Keep pointers to the latest failure and likely edit outside the live window."""
     failure = edit = ""
@@ -78,6 +98,7 @@ class NativeWindow:
         self.deadline = deadline
         self.start = 2
         self.compressions = 0
+        self.format_retries = 0
         self.normalized_queries = 0
 
     def _fits(self, packet):
@@ -95,6 +116,11 @@ class NativeWindow:
         if not self.policy.compact_history:
             return view
         messages = view
+        if self.policy.detect_stalls and all(_truncated_action(m) for m in messages[-2:]):
+            retry = _retry_view(messages, start)
+            if self._fits(retry):
+                self.format_retries += 1
+                return retry
         prefix = messages[:2]
         if start == 2 and self._fits(messages):
             return messages

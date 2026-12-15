@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -21,8 +22,39 @@ class ProgressTests(unittest.TestCase):
 
     def test_literal_overwrite_warns_before_stop(self):
         self.assertIsNone(self.observe(self.write))
-        self.assertFalse(self.observe(self.write.replace("EOF", "END"))["stop"])
+        equivalent = self.write.replace("EOF", "END").replace("<<", "<< ")
+        self.assertFalse(self.observe(equivalent)["stop"])
         self.assertTrue(self.observe(self.write)["stop"])
+
+    def test_expired_revision_cannot_authorize_a_stop(self):
+        window = Mock(compressions=1, deadline=time.monotonic() - 1)
+        self.monitor = NativeProgress(self.root, window=window)
+        for _ in range(4):
+            self.assertIsNone(self.observe("cat api.py", "ok"))
+        window.deadline = time.monotonic() + 30
+        for _ in range(3):
+            self.assertIsNone(self.observe("cat api.py", "ok"))
+        self.assertFalse(self.observe("cat api.py", "ok")["stop"])
+
+    def test_repeated_command_requires_matching_workspace_and_feedback(self):
+        window = Mock(compressions=0, deadline=time.monotonic() + 30)
+        self.monitor = NativeProgress(self.root, window=window)
+        for _ in range(10):
+            self.assertIsNone(self.observe("python check.py", "pending"))
+        window.compressions = 1
+        for _ in range(3):
+            self.assertIsNone(self.observe("python check.py", "pending"))
+        self.assertFalse(self.observe("python check.py", "pending")["stop"])
+        self.source.write_text("updated")
+        for _ in range(4):
+            self.assertIsNone(self.observe("python check.py", "pending"))
+        self.assertIsNone(self.observe("python check.py", "ready"))
+        for _ in range(2):
+            self.assertIsNone(self.observe("python check.py", "ready"))
+        self.assertFalse(self.observe("python check.py", "ready")["stop"])
+        for _ in range(3):
+            self.assertIsNone(self.observe("python check.py", "ready"))
+        self.assertTrue(self.observe("python check.py", "ready")["stop"])
 
     def test_changed_results_and_other_actions_break_the_streak(self):
         for command in (

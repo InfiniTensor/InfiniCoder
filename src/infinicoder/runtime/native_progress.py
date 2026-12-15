@@ -1,14 +1,15 @@
 """Detect consecutive actions with no useful effect in the plain Native loop."""
 
 import re
+import time
 
 from infinicoder.execution.native_delivery import source_bytes
-from infinicoder.execution.workspace_tools import sha256
+from infinicoder.execution.workspace_tools import Workspace, sha256
 
 
 # Only literal, single-command overwrites have a known postcondition. Never
 # interpret expansions, appends, pipelines, or the rest of a shell program.
-_WRITE = re.compile(r"cat[ \t]+<<'(?P<tag>\w+)'[ \t]+>[ \t]*(?P<file>[\w./-]+)[ \t]*")
+_WRITE = re.compile(r"cat[ \t]+<<[ \t]*'(?P<tag>\w+)'[ \t]+>[ \t]*(?P<file>[\w./-]+)[ \t]*")
 _SCRIPT = re.compile(r"python3? +(?P<path>/(?:tmp/[\w./-]+|tmp[\w.-]+)\.py)")
 _FRAME = re.compile(r'^  File "([^"]+)"', re.MULTILINE)
 _SETUP = re.compile(r"^(?:NameError|ModuleNotFoundError|ImportError): .+$", re.MULTILINE)
@@ -46,12 +47,45 @@ def _broken_probe(command, output, checkpoint):
 class NativeProgress:
     """One warning, then return to the caller's independent verifier."""
 
-    def __init__(self, workspace, delivery=None):
+    def __init__(self, workspace, delivery=None, *, window=None):
         self.workspace = workspace
         self.delivery = delivery
+        self.window = window
+        self.revision = None
         self.last = None
         self.count = 0
         self.events = []
+
+    def _repeated_observation(self, command, output, checkpoint):
+        if not self.window or not self.window.compressions or not command:
+            return None
+        code, text = output.get("returncode"), output.get("output")
+        if type(code) is not int or not isinstance(text, str):
+            return None
+        return (
+            "repeated_observation",
+            checkpoint,
+            sha256(command.encode()),
+            code,
+            sha256(text.encode()),
+        )
+
+    def _compare_workspace(self):
+        """Warn before stopping. Lost evidence must start a fresh streak."""
+        if self.count % 4:
+            return None
+        try:
+            revision = Workspace(self.workspace).revision(
+                deadline=min(self.window.deadline, time.monotonic() + 1)
+            )
+        except (OSError, ValueError):
+            self.last = self.revision = None
+            self.count = 0
+            return None
+        previous, self.revision = self.revision, revision
+        if previous is None:
+            return False
+        return True if previous == revision else None
 
     def observe(self, action, output):
         command = action.get("command", "").strip()
@@ -72,10 +106,21 @@ class NativeProgress:
                         pass
             else:
                 key = _broken_probe(command, output, checkpoint)
+            if key is None:
+                key = self._repeated_observation(command, output, checkpoint)
+        if key != self.last:
+            self.revision = None
         self.count = self.count + 1 if key and self.last == key else int(bool(key))
         self.last = key
         if self.count < 2:
             return None
-        event = dict(reason=key[0], repetitions=self.count, stop=self.count >= 3)
+        if key[0] == "repeated_observation":
+            # Shell output alone cannot distinguish a loop from incremental work.
+            stop = self._compare_workspace()
+            if stop is None:
+                return None
+        else:
+            stop = self.count >= 3
+        event = dict(reason=key[0], repetitions=self.count, stop=stop)
         self.events.append(event)
         return event

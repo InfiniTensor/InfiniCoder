@@ -292,6 +292,11 @@ class NativeRunCore:
                         bind_task = getattr(request.context_adapter, "bind_public_task", None)
                         task_binding = bind_task(task) if callable(bind_task) else nullcontext()
                         with task_binding, memory, operation as bound_public_operation:
+                            # Observers create their window on entering the memory binding.
+                            if isinstance(progress, NativeProgress):
+                                progress.window = window or getattr(
+                                    request.context_adapter, "plain_window", None
+                                )
                             bind_public = getattr(
                                 request.context_adapter, "bind_public_operation", None
                             )
@@ -422,6 +427,8 @@ class NativeRunCore:
                     result = dict(result, compacted_queries=window.compressions)
                 if window is not None and window.normalized_queries:
                     result = dict(result, normalized_queries=window.normalized_queries)
+                if getattr(window, "format_retries", 0):
+                    result = dict(result, refocused_queries=window.format_retries)
                 result = dict(
                     result,
                     loop_policy=asdict(request.loop_policy),
