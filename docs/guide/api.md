@@ -82,6 +82,22 @@ Runtime 新增显式的隔离检查配方：同时传入 `public_check_script` �
 ### Native 普通循环
 
 在低层 Python API 中，`CoreRequest.loop_policy` 接受 `NativeLoopPolicy`。
+
+普通 Native 循环默认在执行前检查可识别的编辑。可通过
+`NativeLoopPolicy(review_edits=False)` 关闭。它识别单个字面路径的
+`cat` here-document 重定向和简单的 `sed -i` 替换。若初始重定向越界，
+整条命令都会退回。运行时不会改写命令或替模型操作其他文件。
+
+目录范围沿用调用方提供的 `TaskSpec.allowed_paths`。任务中的明确文件声明也可提供提示，
+例如 `Only edit lib/engine.py.` 或 `Do not modify public.py.`。当任务点名 Python
+公开符号并要求保持接口时，运行时从当前源码跟踪简单的导入别名和原样参数转发。
+若拟修改的位置是转发层且还有调用额度，每个路径最多退回一次并提示候选实现位置。
+模型可以检查后重新提交该编辑。退回操作消耗原有模型调用额度，不产生执行结果。
+`native_result.edit_reviews` 记录退回原因、调用序号、路径和静态推断所用的源码摘要。
+
+这项检查无法推断任意脚本的写入效果。未知命令仍交给原执行器。需要强制隔离时，
+使用相应的沙箱与目录权限配置。单文件隔离交付和自行管理窗口的适配器沿用原流程。
+
 普通循环默认保留原始历史。只有完整请求首次超过输入预算时，`compact_history` 才启动恢复，
 后续请求保留任务和可容纳的近期操作。`normalize_listings` 默认关闭，显式开启后会在普通
 目录列表中替换时间戳，首次超限前也生效。

@@ -50,6 +50,7 @@ class NativeAgent:
         config_class: type = AgentConfig,
         window=None,
         progress=None,
+        edit_review=None,
         **kwargs,
     ):
         """See the `AgentConfig` class for permitted keyword arguments."""
@@ -58,6 +59,7 @@ class NativeAgent:
         self.model = model
         self.window = window
         self.progress = progress
+        self.edit_review = edit_review
         self.env = env
         self.extra_template_vars = {}
         self.logger = logging.getLogger("agent")
@@ -183,7 +185,22 @@ class NativeAgent:
         """Execute actions in message, add observation messages, return them."""
         outputs = []
         event = None
-        for action in message.get("extra", {}).get("actions", []):
+        actions = message.get("extra", {}).get("actions", [])
+        if self.edit_review is not None and len(actions) == 1:
+            decision = self.edit_review.review(
+                actions[0],
+                self.n_calls,
+                can_retry=not self.config.step_limit or self.n_calls < self.config.step_limit,
+            )
+            if decision is not None:
+                return self.add_messages(
+                    self.model.format_message(
+                        role="user",
+                        content="Command not executed. " + decision.guidance,
+                        extra=dict(edit_review=decision.reason, dispatched=False),
+                    )
+                )
+        for action in actions:
             output = self.env.execute(action)
             outputs.append(output)
             if self.progress is not None:

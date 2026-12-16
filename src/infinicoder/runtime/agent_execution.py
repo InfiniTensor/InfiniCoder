@@ -309,6 +309,7 @@ class NativeLoopPolicy:
     compact_history: bool = True
     normalize_listings: bool = False
     detect_stalls: bool = True
+    review_edits: bool = True
 
     def __post_init__(self):
         for name, enabled in vars(self).items():

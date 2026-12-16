@@ -196,14 +196,20 @@ class NativeRunCore:
                     from infinicoder.runtime.native_progress import NativeProgress
 
                     progress = publication
-                    if request.loop_policy.detect_stalls and (
-                        request.context_adapter is None
-                        or getattr(request.context_adapter, "use_plain_window", False)
-                    ):
+                    plain = request.context_adapter is None or getattr(
+                        request.context_adapter, "use_plain_window", False
+                    )
+                    if plain and request.loop_policy.detect_stalls:
                         progress = NativeProgress(request.workspace, publication)
+                    edit_review = None
+                    if plain and request.loop_policy.review_edits and publication is None:
+                        from infinicoder.runtime.native_edit_review import NativeEditReview
+
+                        edit_review = NativeEditReview(request.spec, request.workspace, deadline)
                     agent = NativeAgent(
                         model,
                         environment,
+                        edit_review=edit_review,
                         window=window,
                         progress=progress,
                         **(
@@ -423,6 +429,8 @@ class NativeRunCore:
             # that has no ordinary exit message. Never run another model step.
             if agent is not None:
                 agent.save(trajectory)
+                if agent.edit_review is not None:
+                    result = dict(result, edit_reviews=agent.edit_review.events)
                 if isinstance(agent.progress, NativeProgress) and agent.progress.events:
                     result = dict(result, progress_events=agent.progress.events)
                 window = agent.window or getattr(request.context_adapter, "plain_window", None)
