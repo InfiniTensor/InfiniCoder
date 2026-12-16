@@ -57,7 +57,7 @@ class NativeProgress:
         self.events = []
 
     def _repeated_observation(self, command, output, checkpoint):
-        if not self.window or not self.window.compressions or not command:
+        if not self.window.compressions or not command:
             return None
         code, text = output.get("returncode"), output.get("output")
         if type(code) is not int or not isinstance(text, str):
@@ -93,6 +93,8 @@ class NativeProgress:
         if self.delivery is not None:
             self.delivery.observe(action, output)
             checkpoint = self.delivery.checkpoint
+        if self.window is None or not self.window.recovery.monitor_stalls:
+            return None
         key = None
         if not output.get("exception_info"):
             if output.get("returncode") == 0 and not output.get("output"):

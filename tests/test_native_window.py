@@ -58,6 +58,9 @@ class WindowTest(unittest.TestCase):
         one = previous + [error]
         self.assertIs(self.window(one), one)
         history = one + [error]
+        self.assertIs(self.window(history), history)
+        self.assertEqual(self.window.format_retries, 0)
+        history[3]["content"] = "a" * 2000
         original = copy.deepcopy(history)
         packet = self.window(history)
         self.assertEqual(self.window.format_retries, 1)
@@ -65,12 +68,31 @@ class WindowTest(unittest.TestCase):
         self.assertIn("cut off", packet[-1]["content"])
         self.assertEqual(history, original)
         next_turn = history + turn("pwd", "/workspace")
-        self.assertIs(self.window(next_turn), next_turn)
+        self.assertEqual(self.window(next_turn)[-2], next_turn[-2])
+        self.assertEqual([e["route"] for e in self.window.recovery.events], ["refocus", "compact"])
 
     def test_never_shorten_task_for_feedback(self):
         self.prefix[1]["content"] = "a" * 1000
         with self.assertRaises(MemoryCapacityError):
             self.window(self.prefix + turn("foo", "x" * 500))
+
+    def test_recovery_starts_only_beyond_the_exact_limit(self):
+        from infinicoder.runtime.native_progress import NativeProgress
+
+        history = self.prefix + turn("cat a", "a" * 1024)
+        self.window.limit = count(history, 1)
+        monitor = NativeProgress(None, window=self.window)
+        self.assertIs(self.window(history), history)
+        for _ in range(10):
+            self.assertIsNone(monitor.observe({"command": "ls"}, {"returncode": 0, "output": "a"}))
+        self.assertIsNone(self.window.recovery.report()["first_overflow"])
+        history += turn("cat b", "b")
+        packet = self.window(history)
+        report = self.window.recovery.report()
+        self.assertEqual(report["first_overflow"]["input_tokens"], count(history, 1))
+        self.assertEqual(report["first_overflow"]["limit"], self.window.limit)
+        self.assertEqual(packet[:2], self.prefix)
+        self.assertLessEqual(count(packet, 1), self.window.limit)
 
     def test_projection_controls_are_independent(self):
         listing = "-rw-r--r-- 1 user user 48 Dec 13 16:32 api.py\n"
@@ -91,6 +113,14 @@ class WindowTest(unittest.TestCase):
     def test_listing_dates_do_not_change_model_input(self):
         line = "drwxr-xr-x 2 user user 48 Dec 13 16:32 Jan 12 09:35 logs\n"
         original = self.prefix + turn("ls -la", line)
+        self.assertIs(self.window(original), original)
+        self.window = NativeWindow(
+            count,
+            lambda p: p,
+            1024,
+            time.monotonic() + 5,
+            policy=NativeLoopPolicy(normalize_listings=True),
+        )
         later = self.prefix + turn("ls -la", line.replace("Dec 13 16:32", "May  1  2023"))
         projected = self.window(original)[-1]["content"]
         self.assertEqual(projected, self.window(later)[-1]["content"])

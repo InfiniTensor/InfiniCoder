@@ -97,6 +97,83 @@ class DeliveryTests(unittest.TestCase):
             self.delivery.verify()
         self.assertEqual(self.source.read_bytes(), b"old")
 
+    def test_recovery_compares_the_same_public_check_before_one_final(self):
+        from namespace_support import require_namespace
+        from infinicoder.memory.native_window import NativeWindow
+        from infinicoder.runtime.native_progress import NativeProgress
+        from infinicoder.verification.candidate_public_cpu import (
+            CandidateCpuExecution,
+            CandidateScriptAcceptance,
+        )
+
+        require_namespace()
+        root = self.workspace.parent
+        state = root / "state"
+        state.mkdir()
+        public = root / "public.py"
+        public.write_text(
+            "import api, json\n"
+            "bad = int(api.value != 42)\n"
+            "print(json.dumps(dict(status='failed' if bad else 'passed', passed=1-bad, failed=bad)))\n"
+            "raise SystemExit(bad)\n"
+        )
+        final = root / "final.py"
+        final.write_text("import api\nassert api.value == 42\nprint('1 passed')\n")
+        execution = CandidateCpuExecution(root / "scratch", state)
+        checker = CandidateScriptAcceptance(
+            final,
+            execution,
+            public_script=public,
+            workspace=self.workspace,
+            state=state,
+            coverage="value",
+            observed_paths=("api.py",),
+            feedback="reports",
+        )
+        request = replace(
+            self.delivery.request, acceptance_adapter=checker, budget=CoreBudget(8, 30, 10)
+        )
+        deadline = time.monotonic() + request.budget.wall_seconds
+        delivery = FileDelivery(request, root / "selection", deadline)
+        window = NativeWindow(
+            lambda packet, _: sum(len(m["content"]) for m in packet), lambda p: p, 512, deadline
+        )
+        delivery.recovery = window.recovery
+        draft = delivery.draft.workspace
+        monitor = NativeProgress(draft, delivery, window=window)
+        source = draft / "api.py"
+        source.write_bytes(b"value = 42\n")
+        monitor.observe({}, dict(returncode=0))
+        prefix = [dict(role="system", content="rules"), dict(role="user", content="task")]
+        window(
+            prefix + [dict(role="assistant", content="read"), dict(role="user", content="x" * 2000)]
+        )
+        source.write_bytes(b"value = 41\n")
+        monitor.observe({}, dict(returncode=0))
+        with checker.public_command(request, deadline):
+            pass
+        with patch.object(checker, "probe_source", return_value=(0, {"status": "passed"})):
+            current, evidence = delivery._select(source.read_bytes())
+            self.assertEqual(current, source.read_bytes())
+            self.assertEqual(evidence["checks"][0]["status"], "unknown")
+        with patch.object(
+            checker,
+            "probe_source",
+            side_effect=[
+                (1, {"status": "failed", "failed": 2}),
+                (0, {"status": "passed", "passed": 1}),
+            ],
+        ):
+            _, evidence = delivery._select(source.read_bytes())
+            self.assertEqual(evidence["reason"], "different_test_counts")
+        with patch.object(checker, "verify", wraps=checker.verify) as verify:
+            result, receipt = delivery.verify()
+        verify.assert_called_once()
+        self.assertTrue(result.passed)
+        self.assertEqual(receipt["comparison"]["selected"], "before")
+        self.assertEqual(self.source.read_bytes(), b"value = 42\n")
+        self.assertEqual(source.read_bytes(), b"value = 41\n")
+
     @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
     def test_submission_through_native_loop(self):
         result = self.run_delivery().native_result

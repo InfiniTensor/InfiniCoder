@@ -5,6 +5,7 @@ import time
 
 from infinicoder.memory.native_memory import MemoryCapacityError
 from infinicoder.runtime.agent_execution import NativeLoopPolicy
+from infinicoder.runtime.native_recovery import NativeRecovery
 
 
 _LIST = re.compile(r"ls[ \t]+-(?:la?|al|lA|Al)(?:[ \t]+[\w./][\w./-]*)?")
@@ -92,20 +93,27 @@ class NativeWindow:
 
     def __init__(self, counter, prepare, limit, deadline, *, policy=NativeLoopPolicy()):
         self.policy = policy
+        self.recovery = NativeRecovery(policy)
         self.counter = counter
         self.prepare = prepare
         self.limit = limit
         self.deadline = deadline
         self.start = 2
         self.compressions = 0
-        self.format_retries = 0
         self.normalized_queries = 0
 
-    def _fits(self, packet):
+    @property
+    def format_retries(self):
+        return sum(e["route"] == "refocus" for e in self.recovery.events)
+
+    def count(self, packet):
         count = self.counter(self.prepare(packet), self.deadline - time.monotonic())
         if type(count) is not int or count < 0:
             raise ValueError("invalid chat token count")
-        return count <= self.limit
+        return count
+
+    def _fits(self, packet):
+        return self.count(packet) <= self.limit
 
     def __call__(self, messages):
         if len(messages) <= 2:
@@ -113,17 +121,16 @@ class NativeWindow:
         start = self.start
         view = stable_listings(messages, start) if self.policy.normalize_listings else messages
         self.normalized_queries += int(view is not messages)
-        if not self.policy.compact_history:
-            return view
-        messages = view
-        if self.policy.detect_stalls and all(_truncated_action(m) for m in messages[-2:]):
-            retry = _retry_view(messages, start)
-            if self._fits(retry):
-                self.format_retries += 1
-                return retry
+        return self.recovery.project(self, view)
+
+    def truncation_retry(self, messages):
+        if all(_truncated_action(m) for m in messages[-2:]):
+            return _retry_view(messages, self.start)
+        return None
+
+    def compact(self, messages):
+        start = self.start
         prefix = messages[:2]
-        if start == 2 and self._fits(messages):
-            return messages
         self.compressions += 1
         # Never start a retained turn in the middle of an assistant action.
         starts = [i for i in range(start, len(messages)) if messages[i]["role"] == "assistant"]

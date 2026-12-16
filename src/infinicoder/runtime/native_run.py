@@ -293,10 +293,13 @@ class NativeRunCore:
                         task_binding = bind_task(task) if callable(bind_task) else nullcontext()
                         with task_binding, memory, operation as bound_public_operation:
                             # Observers create their window on entering the memory binding.
+                            active_window = window or getattr(
+                                request.context_adapter, "plain_window", None
+                            )
                             if isinstance(progress, NativeProgress):
-                                progress.window = window or getattr(
-                                    request.context_adapter, "plain_window", None
-                                )
+                                progress.window = active_window
+                            if publication is not None:
+                                publication.recovery = getattr(active_window, "recovery", None)
                             bind_public = getattr(
                                 request.context_adapter, "bind_public_operation", None
                             )
@@ -423,6 +426,8 @@ class NativeRunCore:
                 if isinstance(agent.progress, NativeProgress) and agent.progress.events:
                     result = dict(result, progress_events=agent.progress.events)
                 window = agent.window or getattr(request.context_adapter, "plain_window", None)
+                if getattr(window, "recovery", None) is not None:
+                    result = dict(result, recovery=window.recovery.report())
                 if window is not None and window.compressions:
                     result = dict(result, compacted_queries=window.compressions)
                 if window is not None and window.normalized_queries:

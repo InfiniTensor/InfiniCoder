@@ -307,7 +307,7 @@ class NativeLoopPolicy:
     """Independent controls for the plain loop. Transport limits always apply."""
 
     compact_history: bool = True
-    normalize_listings: bool = True
+    normalize_listings: bool = False
     detect_stalls: bool = True
 
     def __post_init__(self):
