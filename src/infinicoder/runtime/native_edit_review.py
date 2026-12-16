@@ -4,7 +4,7 @@ This is feedback for the agent. The execution adapter remains the authority on
 permissions, including for commands whose effects cannot be inferred here.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import PurePosixPath
 import re
@@ -89,6 +89,7 @@ class EditDecision:
     path: str
     guidance: str
     evidence: tuple = ()
+    stop: bool = False
 
 
 class NativeEditReview:
@@ -118,8 +119,32 @@ class NativeEditReview:
             return None
         decision = self._decide(path, can_retry)
         if decision:
+            streak = 1
+            if self.events:
+                last = self.events[-1]
+                if (
+                    last["call"] + 1 == call
+                    and last["path"] == path
+                    and last["reason"] == decision.reason
+                ):
+                    streak += last["consecutive"]
+            if streak > 1:
+                decision = replace(
+                    decision,
+                    guidance=decision.guidance
+                    + " This path is still blocked. Change approach or submit existing work. "
+                    "Four consecutive rejections of the same path end this run.",
+                    stop=streak >= 4,
+                )
             self.events.append(
-                dict(call=call, path=path, reason=decision.reason, evidence=decision.evidence)
+                dict(
+                    call=call,
+                    path=path,
+                    reason=decision.reason,
+                    evidence=decision.evidence,
+                    consecutive=streak,
+                    stop=decision.stop,
+                )
             )
         return decision
 
@@ -157,18 +182,24 @@ class NativeEditReview:
             return EditDecision(
                 "forwarding_interface",
                 path,
-                f"{path} forwards calls from {name}. The task asks to preserve interfaces. "
-                f"Inspect {target} and implement the behavior in {symbol} there if confirmed. "
-                "If the wrapper itself requires a change, you can resubmit it.",
+                f"Review the implementation, not the public wrapper. Next run: cat {target}\n"
+                f"{name} delegates through {path} to {symbol} in {target}. "
+                f"Apply the intended logic to {target} if confirmed. Keep the wrapper unchanged "
+                "and test via the original public entry.",
                 tuple(chain),
             )
         return None
 
     @staticmethod
     def _scope(path, allowed, reason):
+        hint = (
+            "For a Python check, send the test body to python - <<'PY' and close it with "
+            "PY on a separate line. Do not redirect it to a project file."
+            if path.endswith(".py")
+            else "Run diagnostics inline instead of adding files to the project."
+        )
         return EditDecision(
             reason,
             path,
-            f"{path} is outside the declared edit scope ({', '.join(allowed)[:500]}). "
-            "Run diagnostics inline instead of adding files to the project.",
+            f"{path} is outside the declared edit scope ({', '.join(allowed)[:500]}). " + hint,
         )

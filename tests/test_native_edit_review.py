@@ -69,6 +69,15 @@ class EditReviewTests(unittest.TestCase):
         self.assertIsNone(rule.review(overwrite("service/bridge.py"), 5, can_retry=True))
         self.assertEqual(len(rule.events), 1)
 
+    def test_consecutive_scope_rejections_do_not_include_intervening_tools(self):
+        rule = self.reviewer("Modify only service/impl.py.")
+        proposal = overwrite("extra.py")
+        for step in (1, 2, 3):
+            self.assertFalse(rule.review(proposal, step, can_retry=True).stop)
+        self.assertIsNone(rule.review({"command": "ls"}, 4, can_retry=True))
+        for step in (5, 6, 7, 8):
+            self.assertEqual(rule.review(proposal, step, can_retry=True).stop, step == 8)
+
     def test_ambiguous_or_cyclic_forwarders_do_not_trigger(self):
         for source in (
             "from client import total\n",

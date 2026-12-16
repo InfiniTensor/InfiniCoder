@@ -193,13 +193,22 @@ class NativeAgent:
                 can_retry=not self.config.step_limit or self.n_calls < self.config.step_limit,
             )
             if decision is not None:
-                return self.add_messages(
+                feedback = self.add_messages(
                     self.model.format_message(
                         role="user",
                         content="Command not executed. " + decision.guidance,
                         extra=dict(edit_review=decision.reason, dispatched=False),
                     )
                 )
+                if decision.stop:
+                    self.add_messages(
+                        dict(
+                            role="exit",
+                            content="EditScopeStalled",
+                            extra=dict(exit_status="EditScopeStalled", submission=""),
+                        )
+                    )
+                return feedback
         for action in actions:
             output = self.env.execute(action)
             outputs.append(output)
