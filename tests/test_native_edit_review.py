@@ -45,6 +45,25 @@ class EditReviewTests(unittest.TestCase):
         ):
             self.assertIsNone(write_target(command))
 
+    def test_staged_write_reviews_only_the_effective_destination(self):
+        rule = self.reviewer("Only edit service/impl.py.")
+        script = overwrite("/tmp/draft.py")["command"]
+        for cmd in (
+            'mv -- "/tmp/draft.py" /workspace/client.py',
+            script + "\ncp /tmp/draft.py client.py",
+        ):
+            decision = rule.review({"command": cmd}, 1, can_retry=True)
+            self.assertEqual((decision.path, decision.reason), ("client.py", "source_scope"))
+        for cmd in (
+            script + "\ncp /tmp/draft.py service/impl.py",
+            script + "\ncp /tmp/other.py client.py",
+            script + "\ncp /tmp/draft.py $dest",
+            script + "\ncp /tmp/draft.py service",
+            "cat >/tmp/draft.py <<END\ncp /tmp/draft.py client.py\nEND",
+            "mv /tmp/../workspace/service/impl.py client.py",
+        ):
+            self.assertIsNone(rule.review({"command": cmd}, 2, can_retry=True))
+
     def test_scope_distinguishes_project_edits_scratch_and_requested_artifacts(self):
         rule = self.reviewer("Only edit service/impl.py.", required_artifacts=["result.json"])
         for path in ("service/impl.py", "/tmp/check.py", "result.json"):

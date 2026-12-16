@@ -85,8 +85,10 @@ Runtime 新增显式的隔离检查配方：同时传入 `public_check_script` �
 
 普通 Native 循环默认在执行前检查可识别的编辑。可通过
 `NativeLoopPolicy(review_edits=False)` 关闭。它识别单个字面路径的
-`cat` here-document 重定向和简单的 `sed -i` 替换。若初始重定向越界，
-整条命令都会退回。运行时不会改写命令或替模型操作其他文件。
+`cat` here-document 重定向和简单的 `sed -i` 替换。对从 `/tmp` 用 `cp` 或 `mv`
+直接写入项目文件的操作，也检查目标文件。若同一条命令先用 here-document
+写临时文件，再复制或移动该文件，则只解析结束标记后的单条转存命令。
+识别到越界会退回整条命令。运行时不会改写命令或替模型操作其他文件。
 
 目录范围沿用调用方提供的 `TaskSpec.allowed_paths`。任务中的明确文件声明也可提供提示，
 例如 `Only edit lib/engine.py.` 或 `Do not modify public.py.`。当任务点名 Python

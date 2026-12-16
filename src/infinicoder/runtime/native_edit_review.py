@@ -22,6 +22,9 @@ _WRITES = (
     re.compile(rf"cat[ \t]+>>?[ \t]*{_DEST}[ \t]+{_DOC}"),
 )
 _SED = re.compile(rf"sed[ \t]+-i[ \t]+'[^'\n]+'[ \t]+{_DEST}")
+_INSTALL = re.compile(
+    rf"""(?:cp|mv)[ \t]+(?:--[ \t]+)?(?P<q>['"]?)(?P<tmp>/tmp/{_PATH})(?P=q)[ \t]+{_DEST}"""
+)
 _FILE = r"[\w/-]+(?:\.[\w-]+)+"
 _ONLY = re.compile(
     rf"(?:^|[.!?]\s+|\n)(?:only (?:edit|modify|change)|(?:edit|modify|change) only|"
@@ -49,12 +52,25 @@ def _relative(name):
     return str(path)
 
 
+def _staged_target(command, expected=None):
+    """Recognize a single literal copy or move out of scratch space."""
+    match = _INSTALL.fullmatch(command)
+    if not match or (expected is not None and match["tmp"] != expected):
+        return None
+    source = PurePosixPath(match["tmp"])
+    if ".." in source.parts or source == PurePosixPath("/tmp"):
+        return None
+    if match["path"].endswith("/") or match["path"].split("/")[-1] == ".":
+        return None
+    return _relative(match["path"])
+
+
 def write_target(command):
     """Read only a single literal destination, never execute or rewrite shell."""
     header, sep, body = command.strip().partition("\n")
     if not sep:
         match = _SED.fullmatch(header)
-        return _relative(match["path"]) if match else None
+        return _relative(match["path"]) if match else _staged_target(header)
     for pattern in _WRITES:
         match = pattern.fullmatch(header.rstrip())
         if match:
@@ -62,7 +78,13 @@ def write_target(command):
             # A trailing command does not cancel the first redirection. Reject
             # the entire action on conflict, never execute a selected fragment.
             if match["tag"] in lines:
-                return _relative(match["path"])
+                target = _relative(match["path"])
+                if target is not None:
+                    return target
+                # Never scan the document body for commands. A staged write
+                # must transfer the very same file after the closing delimiter.
+                tail = "\n".join(lines[lines.index(match["tag"]) + 1 :]).strip()
+                return _staged_target(tail, match["path"])
     return None
 
 
@@ -116,6 +138,11 @@ class NativeEditReview:
             return None
         path = write_target(action.get("command", ""))
         if not path:
+            return None
+        try:
+            if (self.workspace / path).is_dir():
+                return None
+        except OSError:
             return None
         decision = self._decide(path, can_retry)
         if decision:
