@@ -10,12 +10,8 @@ from infinicoder.analysis.qualified_symbols import forwarding_chain
 from infinicoder.execution.native_cpu import CpuExecution
 from infinicoder.execution.native_delivery import source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
-from infinicoder.models.model_client import ProviderError
-from infinicoder.models.native_delivery_policy import (
-    ConfirmedNotDispatched,
-    NativeDeliveryExhausted,
-)
-from infinicoder.verification.behavior_examples import check_endpoint, examples_from_task
+from infinicoder.verification.behavior_examples import check_endpoint
+from infinicoder.verification.public_examples import public_examples
 
 
 @dataclass(frozen=True)
@@ -106,103 +102,117 @@ def locate_target(review, task):
 
 
 class BehaviorReview:
-    """A model example is a hypothesis. Only the caller can accept a solution."""
+    """Defer a plain submission only on an explicit, current contradiction."""
 
     @classmethod
-    def bind(cls, request, review, auxiliary):
+    def bind(cls, request, review, deadline):
         if review is None or not isinstance(request.execution_adapter, CpuExecution):
             return None
         target = locate_target(review, request.spec.task)
-        return cls(request, target, auxiliary) if target else None
+        if not target:
+            return None
+        bound = cls(request, target, deadline)
+        if target.parameters is not None:
 
-    def __init__(self, request, target, auxiliary):
+            def read(path):
+                return source_bytes(request.workspace, path)
+
+            try:
+                bound.cases, bound.origins, bound.hashes = public_examples(
+                    request.spec.task, target.entry, target.parameters, read
+                )
+            except (OSError, ValueError, SyntaxError, RecursionError, OverflowError) as exc:
+                bound.events.append(dict(status="unsupported", error=type(exc).__name__))
+            if bound.cases:
+                bound.events.append(
+                    dict(
+                        status="examples",
+                        cases=bound.cases,
+                        sources=bound.origins,
+                        hashes=bound.hashes,
+                    )
+                )
+        bound.protected = set(review.protected)
+        return bound
+
+    def __init__(self, request, target, deadline):
         self.request = request
         self.target = target
-        self.auxiliary = auxiliary
+        self.deadline = deadline
         self.events = []
-        self.cases = None
+        self.cases = []
+        self.origins = []
+        self.hashes = {}
+        self.protected = set()
         self.last = None
-        self.last_digest = None
         self.repairs = 0
         self.checks = 0
         self.warned = set()
 
-    def _examples(self):
-        if self.cases is None:
-            self.cases = []
-            try:
-                self.cases = examples_from_task(
-                    self.request.spec.task,
-                    self.auxiliary,
-                    self.auxiliary.deadline,
-                    self.target.parameters,
-                )
-            except (
-                OSError,
-                ValueError,
-                TypeError,
-                IndexError,
-                KeyError,
-                RecursionError,
-                ProviderError,
-                ConfirmedNotDispatched,
-                NativeDeliveryExhausted,
-            ) as exc:
-                self.events.append(dict(status="examples_unavailable", error=type(exc).__name__))
-            else:
-                self.events.append(dict(status="examples", cases=self.cases))
-        return self.cases
-
     def _check(self, revision):
-        cases = self._examples()
-        if not cases or self.checks >= 3:
+        if not self.cases or self.checks >= 3:
             return None
         self.checks += 1
-        deadline = min(self.auxiliary.deadline, time.monotonic() + 6)
-        for endpoint in dict.fromkeys((self.target.entry, self.target.implementation)):
-            result = check_endpoint(
-                self.request.execution_adapter, self.request.workspace, endpoint, cases, deadline
-            )
-            self.events.append(dict(revision=revision, **result))
-            if result["status"] == "mismatch":
-                case = json.dumps(result["case"], ensure_ascii=True)[:480]
-                actual = json.dumps(result["actual"], ensure_ascii=True)[:220]
-                return (
-                    f"Possible counterexample for {endpoint}: {case}. Observed {actual}. "
-                    "The example was inferred from the task. Check the specification first. "
-                    "If the example is wrong, keep your code and submit."
-                )
-        return None
+        deadline = min(self.deadline - 2, time.monotonic() + 6)
 
-    def observe(self, call, *, submitting=False, diagnostic=False):
-        if len(self.events) >= 16 or self.auxiliary.deadline - time.monotonic() < 4:
+        def probe():
+            return check_endpoint(
+                self.request.execution_adapter,
+                self.request.workspace,
+                self.target.entry,
+                self.cases,
+                deadline,
+            )
+
+        result = probe()
+        if result["status"] != "mismatch":
+            self.events.append(dict(revision=revision, **result))
+            return None
+        if (
+            probe() != result
+            or Workspace(self.request.workspace).revision(deadline=deadline) != revision
+        ):
+            self.events.append(dict(revision=revision, status="unconfirmed"))
+            return None
+        index = next(i for i, c in enumerate(self.cases) if c is result["case"])
+        origin = self.origins[index]
+        self.events.append(dict(revision=revision, source=origin, **result))
+        case = json.dumps(result["case"], ensure_ascii=True)[:480]
+        actual = json.dumps(result["actual"], ensure_ascii=True)[:220]
+        return (
+            f"Public example from {origin['source']}:{origin['line']} failed twice "
+            f"at {self.target.entry}: {case}. Observed {actual}."
+        )
+
+    def observe(self, call, *, submitting=False):
+        if not submitting or len(self.events) >= 16 or self.deadline - time.monotonic() < 10:
             return None
         try:
-            return self._observe(call, submitting, diagnostic)
+            return self._observe(call)
         except (ValueError, OSError, SyntaxError, RecursionError, OverflowError) as exc:
             self.events.append(dict(status="unavailable", call=call, error=type(exc).__name__))
             return None
 
-    def _observe(self, call, submitting, diagnostic):
+    def _observe(self, call):
         target = self.target
-        raw = source_bytes(self.request.workspace, target.path)
+        root = self.request.workspace
+        raw = source_bytes(root, target.path)
         digest = sha256(raw)
         changed = digest != target.chain[-1][2]
-        if not (submitting or diagnostic or (changed and digest != self.last_digest)):
-            return None
-        self.last_digest = digest
-        wrappers = []
-        for path, _, original in target.chain[:-1]:
-            if sha256(source_bytes(self.request.workspace, path)) != original:
-                wrappers.append(path)
-        # A single-function structural check depends on exactly one file.
-        revision = (
-            digest
-            if target.scope
-            else Workspace(self.request.workspace).revision(
-                deadline=min(self.auxiliary.deadline, time.monotonic() + 1)
-            )
-        )
+        wrappers = [
+            path
+            for path, _, original in target.chain[:-1]
+            if sha256(source_bytes(root, path)) != original
+        ]
+        if target.scope:
+            revision = digest
+        else:
+            if not self.cases and not self.protected.intersection(wrappers):
+                return None
+            if any(sha256(source_bytes(root, path)) != h for path, h in self.hashes.items()):
+                self.events.append(dict(status="stale", call=call))
+                return None
+            revision = Workspace(root).revision(deadline=min(self.deadline, time.monotonic() + 1))
         if revision == self.last:
             return None
         self.last = revision
@@ -213,20 +223,18 @@ class BehaviorReview:
             outside = rest != target.scope[1]
         reason = None
         if outside:
-            reason = "Check for changes outside the allowed function body or to its signature."
-        elif wrappers:
-            reason = f"Forwarding files changed: {', '.join(wrappers)[:300]}. Check the original interfaces."
-        elif not changed:
-            reason = "The implementation is unchanged. Test scripts alone do not deliver the requested fix."
-        if (
-            self.request.loop_policy.propose_examples
-            and target.parameters is not None
-            and not outside
-            and not wrappers
+            reason = "Changes outside the allowed function body or to its signature."
+        elif self.protected.intersection(wrappers):
+            reason = (
+                "A protected forwarding file changed: "
+                + ", ".join(sorted(self.protected.intersection(wrappers)))[:300]
+            )
+        elif (
+            target.scope and not changed and re.match(r"Implement\b", self.request.spec.task, re.I)
         ):
-            mismatch = self._check(revision)
-            if mismatch:
-                reason = (reason + " " if reason else "") + mismatch
+            reason = "The requested function body is unchanged."
+        elif not target.scope:
+            reason = self._check(revision)
         self.events.append(
             dict(
                 status="inspected",
@@ -243,11 +251,7 @@ class BehaviorReview:
         self.repairs += 1
         _, symbol, _ = target.chain[-1]
         self.events.append(dict(status="repair", call=call, revision=revision, reason=reason))
-        inspect = f"Inspect the function in {target.path}"
-        if target.entry:
-            inspect = f"Run tail -n 35 {target.path}"
         return (
             f"{reason}\nReview {symbol} in {target.path}. "
-            f"{inspect}, edit the implementation if needed, "
-            "then verify via the public entry. Use one command per turn."
+            "Preserve the declared interface and use one command per turn."
         )

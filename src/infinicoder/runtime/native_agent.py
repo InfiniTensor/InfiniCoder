@@ -230,11 +230,6 @@ class NativeAgent:
         observations = self.add_messages(
             *self.model.format_observation_messages(message, outputs, self.get_template_vars())
         )
-        if self.behavior is not None and len(actions) == 1 and observations:
-            advice = self._behavior_feedback(diagnostic=command.startswith(("python ", "python3 ")))
-            if advice:
-                observations[-1]["content"] += "\nDevelopment check: " + advice
-                return observations
         if event:
             if event["stop"]:
                 self.add_messages(

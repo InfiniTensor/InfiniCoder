@@ -351,7 +351,11 @@ class NativeRunCore:
                                     )
                                 )
                             )
-                            if callable(bind_auxiliary) or review_behavior:
+                            if review_behavior:
+                                from infinicoder.runtime.native_behavior import BehaviorReview
+
+                                agent.behavior = BehaviorReview.bind(request, edit_review, deadline)
+                            if callable(bind_auxiliary):
                                 auxiliary = AuxiliaryCallBudget(
                                     request,
                                     agent,
@@ -361,14 +365,6 @@ class NativeRunCore:
                                     prepare=model._prepare_messages_for_api,
                                     public_task=task,
                                 )
-                                if review_behavior:
-                                    from infinicoder.runtime.native_behavior import BehaviorReview
-
-                                    agent.behavior = BehaviorReview.bind(
-                                        request, edit_review, auxiliary
-                                    )
-                                    if agent.behavior is None:
-                                        auxiliary = None
                             auxiliary_context = (
                                 bind_auxiliary(auxiliary)
                                 if callable(bind_auxiliary)
