@@ -218,7 +218,12 @@ class BehaviorReview:
             reason = f"Forwarding files changed: {', '.join(wrappers)[:300]}. Check the original interfaces."
         elif not changed:
             reason = "The implementation is unchanged. Test scripts alone do not deliver the requested fix."
-        if target.parameters is not None and not outside and not wrappers:
+        if (
+            self.request.loop_policy.propose_examples
+            and target.parameters is not None
+            and not outside
+            and not wrappers
+        ):
             mismatch = self._check(revision)
             if mismatch:
                 reason = (reason + " " if reason else "") + mismatch

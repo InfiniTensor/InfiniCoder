@@ -25,15 +25,24 @@ class BehaviorReviewTests(unittest.TestCase):
         self.aux.request.model_profile.output_reserve = 2048
         self.aux.query_once.return_value = {"content": '[{"args":[[5,6]],"iterator":0,"expect":2}]'}
 
-    def review(self, task):
+    def review(self, task, *, examples=True):
         from infinicoder.execution.native_cpu import CpuExecution
+        from infinicoder.runtime.agent_execution import NativeLoopPolicy
 
         spec = TaskSpec(task)
         editor = NativeEditReview(spec, self.root, self.aux.deadline)
         request = SimpleNamespace(
+            loop_policy=NativeLoopPolicy(propose_examples=examples),
             workspace=self.root, spec=spec, execution_adapter=CpuExecution(self.root.parent / "tmp")
         )
         return BehaviorReview.bind(request, editor, self.aux)
+
+    def test_structural_review_needs_no_model_examples(self):
+        review = self.review("Repair layout.size. Preserve public interfaces.", examples=False)
+        self.assertIn("unchanged", review.observe(1, diagnostic=True))
+        self.source.write_text("def size(values): return len(values)\n")
+        self.assertIsNone(review.observe(2, submitting=True))
+        self.aux.query_once.assert_not_called()
 
     def test_only_consistent_data_examples(self):
         self.assertFalse(parse_examples('[{"args":[],"expect":0,"command":"ls"}]'))

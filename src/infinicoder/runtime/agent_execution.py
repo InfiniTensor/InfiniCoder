@@ -311,6 +311,7 @@ class NativeLoopPolicy:
     detect_stalls: bool = True
     review_edits: bool = True
     verify_behavior: bool = True
+    propose_examples: bool = False
 
     def __post_init__(self):
         for name, enabled in vars(self).items():
