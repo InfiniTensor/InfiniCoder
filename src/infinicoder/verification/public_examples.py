@@ -40,7 +40,21 @@ def _example(node, entry, parameters):
     if not minimum <= len(call.args) <= len(names):
         return None
     try:
-        case = dict(args=[_literal(arg) for arg in call.args], expect=_literal(expr.comparators[0]))
+        args = []
+        case = dict(args=args, expect=_literal(expr.comparators[0]))
+        for i, arg in enumerate(call.args):
+            if (
+                isinstance(arg, ast.Call)
+                and isinstance(arg.func, ast.Name)
+                and arg.func.id == "iter"
+                and len(arg.args) == 1
+                and not arg.keywords
+                and isinstance(arg.args[0], ast.List)
+                and "iterator" not in case
+            ):
+                case["iterator"] = i
+                arg = arg.args[0]
+            args.append(_literal(arg))
         if len(json.dumps(case, allow_nan=False)) <= 1024:
             return case
     except (ValueError, TypeError, OverflowError):
@@ -91,7 +105,7 @@ def public_examples(task, entry, parameters, read):
         case = _example(node, name, parameters)
         if case is None:
             return
-        key = json.dumps(case["args"], sort_keys=True)
+        key = json.dumps([case["args"], case.get("iterator")], sort_keys=True)
         if key in seen and json.dumps(seen[key]["expect"], sort_keys=True) != json.dumps(
             case["expect"], sort_keys=True
         ):

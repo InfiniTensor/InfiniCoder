@@ -9,19 +9,44 @@ from infinicoder.execution.workspace_tools import run_process
 
 # Static runner. All proposed values travel as JSON data in a separate argv slot.
 _RUN = """
-import importlib, json, sys
+import copy, importlib, json, sys
+
+class SinglePass:
+    def __init__(self, values):
+        self.source = iter(values)
+        self.reads = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.reads += 1
+        return next(self.source)
+
 fn = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
 for case in json.loads(sys.argv[3]):
     args = case['args']
+    before = copy.deepcopy(args)
     if 'iterator' in case:
         i = case['iterator']
-        args[i] = iter(args[i])
+        args[i] = SinglePass(args[i])
     try:
         value = fn(*args)
     except Exception as exc:
         row = {'raises': type(exc).__name__}
     else:
-        row = {'expect': value}
+        row = {}
+        for metric in case['metrics']:
+            if metric == 'expect':
+                row[metric] = value
+            elif metric == 'length':
+                row[metric] = len(value) if hasattr(value, '__len__') else sum(1 for _ in value)
+            elif metric == 'reads':
+                row[metric] = args[case['iterator']].reads
+            elif metric == 'mutated':
+                row[metric] = before != args
+            elif metric == 'aliases_input':
+                row[metric] = any(value is a for a in args)
     print(json.dumps(row, allow_nan=False))
 """
 
@@ -45,7 +70,11 @@ def _equal(actual, expected):
 def check_endpoint(execution, root, endpoint, cases, deadline):
     """Use the original CPU namespace with the project mounted read-only."""
     module, name = endpoint.rsplit(".", 1)
-    inputs = [{k: v for k, v in c.items() if k in ("args", "iterator")} for c in cases]
+    inputs = []
+    for case in cases:
+        data = {k: case[k] for k in ("args", "iterator") if k in case}
+        data["metrics"] = [k for k in case if k not in data]
+        inputs.append(data)
     command = ["python", "-B", "-c", _RUN, module, name, json.dumps(inputs)]
     argv = execution.builder(root, command)
     mounts = [i for i, arg in enumerate(argv) if arg == "--bind"]
@@ -61,7 +90,7 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
         return {"status": "unavailable", "endpoint": endpoint}
     for case, line in zip(cases, lines):
         actual = json.loads(line)
-        expected = {k: v for k, v in case.items() if k in ("expect", "raises")}
+        expected = {k: v for k, v in case.items() if k not in ("args", "iterator")}
         if not _equal(actual, expected):
             return dict(status="mismatch", endpoint=endpoint, case=case, actual=actual)
     return dict(status="matched", endpoint=endpoint)

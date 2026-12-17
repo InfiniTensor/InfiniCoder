@@ -11,6 +11,7 @@ from infinicoder.execution.native_cpu import CpuExecution
 from infinicoder.execution.native_delivery import source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
 from infinicoder.verification.behavior_examples import check_endpoint
+from infinicoder.verification.input_semantics import add_invariants
 from infinicoder.verification.public_examples import public_examples
 
 
@@ -121,6 +122,7 @@ class BehaviorReview:
                 bound.cases, bound.origins, bound.hashes = public_examples(
                     request.spec.task, target.entry, target.parameters, read
                 )
+                add_invariants(request.spec.task, target.parameters, bound.cases, bound.origins)
             except (OSError, ValueError, SyntaxError, RecursionError, OverflowError) as exc:
                 bound.events.append(dict(status="unsupported", error=type(exc).__name__))
             if bound.cases:
@@ -179,9 +181,12 @@ class BehaviorReview:
         self.events.append(dict(revision=revision, source=origin, **result))
         case = json.dumps(result["case"], ensure_ascii=True)[:480]
         actual = json.dumps(result["actual"], ensure_ascii=True)[:220]
+        hint = ""
+        if "iterator" in result["case"]:
+            hint = " The iterable is single-pass. Check for a second traversal or an early read."
         return (
             f"Public example from {origin['source']}:{origin['line']} failed twice "
-            f"at {self.target.entry}: {case}. Observed {actual}."
+            f"at {self.target.entry}: {case}. Observed {actual}.{hint}"
         )
 
     def observe(self, call, *, submitting=False):

@@ -94,3 +94,51 @@ class BehaviorReviewTests(unittest.TestCase):
         self.source.write_text("def size(values): return len(values)\n")
         self.assertIsNone(review.observe(4, submitting=True))
         self.assertEqual(review.events[-2]["status"], "matched")
+
+    def test_declared_one_shot_contract_and_zero_reads(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text(
+            "def size(items, limit):\n    list(items)\n    return list(items)[:limit]\n"
+        )
+        task = (
+            "Fix layout.size. Keep interfaces. Takes a single-pass iterator of integers and "
+            "returns the first min(len(items), limit) items. limit must be a nonnegative integer. "
+            "limit=0 consumes nothing."
+        )
+        review = self.review(task)
+        self.assertEqual(len(review.cases), 3)
+        self.assertIn("single-pass", review.observe(2, submitting=True))
+        self.source.write_text("def size(items, limit): return list(items)[:limit]\n")
+        self.assertIn("reads", review.observe(4, submitting=True))
+        self.source.write_text(
+            "def size(items, limit): return list(items)[:limit] if limit else []\n"
+        )
+        self.assertIsNone(review.observe(6, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "matched")
+        self.assertFalse(self.review(task.replace("single-pass", "reusable")).cases)
+
+    def test_mutation_and_alias_contracts_are_independent(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        task = (
+            "Fix layout.size. Preserve interfaces. Returns a new list. No input mutation.\n"
+            "assert layout.size([2,1]) == [1,2]"
+        )
+        review = self.review(task)
+        self.source.write_text("def size(values): values.sort(); return values\n")
+        self.assertIn("failed twice", review.observe(2, submitting=True))
+        actual = next(e["actual"] for e in review.events if e["status"] == "mismatch")
+        self.assertEqual(actual, dict(expect=[1, 2], mutated=True, aliases_input=True))
+        self.source.write_text("def size(values): return sorted(values)\n")
+        self.assertIsNone(review.observe(4, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "matched")
+
+    def test_explicit_iterator_is_not_folded_into_a_list_example(self):
+        review = self.review(
+            "Fix layout.size. Preserve interfaces.\n"
+            "assert layout.size(iter([7])) == 1\nassert layout.size([7]) == 1"
+        )
+        self.assertEqual([case.get("iterator") for case in review.cases], [0, None])
