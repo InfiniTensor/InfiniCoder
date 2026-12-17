@@ -334,7 +334,24 @@ class NativeRunCore:
                             bind_auxiliary = getattr(
                                 request.context_adapter, "bind_auxiliary_calls", None
                             )
-                            if callable(bind_auxiliary):
+                            review_behavior = (
+                                request.loop_policy.verify_behavior
+                                and edit_review is not None
+                                and request.context_adapter is None
+                                and request.planning_adapter is None
+                                and scope_adapter is None
+                                and mode == "caller_verbatim"
+                                and request.budget.max_model_calls >= 6
+                                and callable(
+                                    getattr(request.transport_adapter, "limit_request", None)
+                                )
+                                and callable(
+                                    getattr(
+                                        request.transport_adapter, "remaining_physical_calls", None
+                                    )
+                                )
+                            )
+                            if callable(bind_auxiliary) or review_behavior:
                                 auxiliary = AuxiliaryCallBudget(
                                     request,
                                     agent,
@@ -344,6 +361,14 @@ class NativeRunCore:
                                     prepare=model._prepare_messages_for_api,
                                     public_task=task,
                                 )
+                                if review_behavior:
+                                    from infinicoder.runtime.native_behavior import BehaviorReview
+
+                                    agent.behavior = BehaviorReview.bind(
+                                        request, edit_review, auxiliary
+                                    )
+                                    if agent.behavior is None:
+                                        auxiliary = None
                             auxiliary_context = (
                                 bind_auxiliary(auxiliary)
                                 if callable(bind_auxiliary)
@@ -431,6 +456,8 @@ class NativeRunCore:
                 agent.save(trajectory)
                 if agent.edit_review is not None:
                     result = dict(result, edit_reviews=agent.edit_review.events)
+                if agent.behavior is not None:
+                    result = dict(result, behavior_reviews=agent.behavior.events)
                 if isinstance(agent.progress, NativeProgress) and agent.progress.events:
                     result = dict(result, progress_events=agent.progress.events)
                 window = agent.window or getattr(request.context_adapter, "plain_window", None)

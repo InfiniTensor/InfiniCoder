@@ -60,6 +60,7 @@ class NativeAgent:
         self.window = window
         self.progress = progress
         self.edit_review = edit_review
+        self.behavior = None
         self.env = env
         self.extra_template_vars = {}
         self.logger = logging.getLogger("agent")
@@ -186,6 +187,18 @@ class NativeAgent:
         outputs = []
         event = None
         actions = message.get("extra", {}).get("actions", [])
+        if self.behavior is not None and len(actions) == 1:
+            command = actions[0].get("command", "").strip()
+            if command == "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT":
+                advice = self._behavior_feedback(submitting=True)
+                if advice:
+                    return self.add_messages(
+                        self.model.format_message(
+                            role="user",
+                            content="Submission deferred. " + advice,
+                            extra=dict(behavior_review=True, dispatched=False),
+                        )
+                    )
         if self.edit_review is not None and len(actions) == 1:
             decision = self.edit_review.review(
                 actions[0],
@@ -217,6 +230,11 @@ class NativeAgent:
         observations = self.add_messages(
             *self.model.format_observation_messages(message, outputs, self.get_template_vars())
         )
+        if self.behavior is not None and len(actions) == 1 and observations:
+            advice = self._behavior_feedback(diagnostic=command.startswith(("python ", "python3 ")))
+            if advice:
+                observations[-1]["content"] += "\nDevelopment check: " + advice
+                return observations
         if event:
             if event["stop"]:
                 self.add_messages(
@@ -245,6 +263,11 @@ class NativeAgent:
                 }
                 observations[-1]["content"] += "\n" + advice[event["reason"]]
         return observations
+
+    def _behavior_feedback(self, **trigger):
+        if self.n_calls >= self.config.step_limit - 1:
+            return None
+        return self.behavior.observe(self.n_calls, **trigger)
 
     def serialize(self, *extra_dicts) -> dict:
         """Serialize agent state to a json-compatible nested dictionary for saving."""
