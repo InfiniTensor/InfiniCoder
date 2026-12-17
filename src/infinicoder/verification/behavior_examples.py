@@ -17,17 +17,29 @@ Do not guess unspecified behavior, execute commands, or write code. Use [] if
 the function cannot be exercised with plain data."""
 
 
-def examples_from_task(task, auxiliary, deadline):
+def examples_from_task(task, auxiliary, deadline, parameters):
+    names, minimum = parameters
+    schema = (
+        f"\nPositional arguments in order: {', '.join(names)}. "
+        f"Supply {minimum} to {len(names)} items in args. Each item is one argument. "
+        "Use expect for the return value itself, without an extra enclosing list."
+    )
     response = auxiliary.query_once(
-        [dict(role="system", content=_PROMPT), dict(role="user", content=task)],
+        [dict(role="system", content=_PROMPT + schema), dict(role="user", content=task)],
         output_tokens=min(512, auxiliary.request.model_profile.output_reserve),
         absolute_deadline=min(deadline, time.monotonic() + 45),
     )
-    return parse_examples(response["content"])
+    return [
+        case
+        for case in parse_examples(response["content"])
+        if minimum <= len(case["args"]) <= len(names)
+    ]
 
 
 def parse_examples(text):
     """Reject malformed or contradictory examples without changing the main protocol."""
+    if not isinstance(text, str):
+        return []
     text = text.strip()
     if text.startswith("```"):
         text = text.removeprefix("```").removeprefix("json").removesuffix("```").strip()

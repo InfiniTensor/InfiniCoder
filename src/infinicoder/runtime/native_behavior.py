@@ -23,6 +23,7 @@ class BehaviorTarget:
     chain: tuple
     entry: str | None
     scope: tuple | None = None
+    parameters: tuple | None = None
 
     @property
     def path(self):
@@ -53,6 +54,22 @@ def _function_scope(raw, name):
     return sha256(body.encode()), sha256(ast.dump(tree).encode())
 
 
+def _parameters(raw, symbol):
+    """Pin the original positional signature before any candidate can change it."""
+    node = next(
+        n
+        for n in ast.parse(raw).body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == symbol
+    )
+    args = node.args
+    if isinstance(node, ast.AsyncFunctionDef) or args.vararg or None in args.kw_defaults:
+        return None
+    names = tuple(a.arg for a in args.posonlyargs + args.args)
+    if len(names) > 12 or sum(map(len, names)) > 300:
+        return None
+    return names, len(names) - len(args.defaults)
+
+
 def locate_target(review, task):
     cutoff = min(review.deadline, time.monotonic() + 0.25)
 
@@ -80,8 +97,10 @@ def locate_target(review, task):
                 if chain:
                     matches.append(BehaviorTarget(chain, entry))
             if len(matches) == 1:
-                return matches[0]
-    except (ValueError, SyntaxError, OSError, RecursionError):
+                target = matches[0]
+                params = _parameters(read(target.path), target.chain[-1][1])
+                return BehaviorTarget(target.chain, target.entry, parameters=params)
+    except (ValueError, SyntaxError, OSError, RecursionError, StopIteration):
         return None
     return None
 
@@ -113,7 +132,10 @@ class BehaviorReview:
             self.cases = []
             try:
                 self.cases = examples_from_task(
-                    self.request.spec.task, self.auxiliary, self.auxiliary.deadline
+                    self.request.spec.task,
+                    self.auxiliary,
+                    self.auxiliary.deadline,
+                    self.target.parameters,
                 )
             except (
                 OSError,
@@ -173,8 +195,13 @@ class BehaviorReview:
         for path, _, original in target.chain[:-1]:
             if sha256(source_bytes(self.request.workspace, path)) != original:
                 wrappers.append(path)
-        revision = Workspace(self.request.workspace).revision(
-            deadline=min(self.auxiliary.deadline, time.monotonic() + 1)
+        # A single-function structural check depends on exactly one file.
+        revision = (
+            digest
+            if target.scope
+            else Workspace(self.request.workspace).revision(
+                deadline=min(self.auxiliary.deadline, time.monotonic() + 1)
+            )
         )
         if revision == self.last:
             return None
@@ -191,7 +218,7 @@ class BehaviorReview:
             reason = f"Forwarding files changed: {', '.join(wrappers)[:300]}. Check the original interfaces."
         elif not changed:
             reason = "The implementation is unchanged. Test scripts alone do not deliver the requested fix."
-        if target.entry and not outside and not wrappers:
+        if target.parameters is not None and not outside and not wrappers:
             mismatch = self._check(revision)
             if mismatch:
                 reason = (reason + " " if reason else "") + mismatch

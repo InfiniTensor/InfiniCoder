@@ -23,9 +23,7 @@ class BehaviorReviewTests(unittest.TestCase):
         self.source.write_text("def size(values): return 0\n")
         self.aux = Mock(deadline=time.monotonic() + 60)
         self.aux.request.model_profile.output_reserve = 2048
-        self.aux.query_once.return_value = {
-            "content": '[{"args":[[5,6]],"iterator":0,"expect":2}]'
-        }
+        self.aux.query_once.return_value = {"content": '[{"args":[[5,6]],"iterator":0,"expect":2}]'}
 
     def review(self, task):
         from infinicoder.execution.native_cpu import CpuExecution
@@ -46,6 +44,16 @@ class BehaviorReviewTests(unittest.TestCase):
     def test_ambiguous_targets_do_not_start_checks(self):
         self.assertIsNone(self.review("Keep interfaces of layout.size and totals.size."))
         self.assertIsNone(self.review("Preserve public interfaces."))
+
+    def test_filter_malformed_argument_lists_against_original_signature(self):
+        self.source.write_text("def size(values, extra=0): return 0\n")
+        review = self.review("Fix layout.size. Keep the public interface.")
+        self.aux.query_once.return_value = {
+            "content": '[{"args":[],"expect":0},{"args":[[1]],"expect":1},'
+            '{"args":[[1],2],"expect":3},{"args":[[],1,2],"expect":3}]'
+        }
+        self.source.write_text("def size(): return 0\n")
+        self.assertEqual([c["args"] for c in review._examples()], [[[1]], [[1], 2]])
 
     def test_function_boundary_and_unchanged_source(self):
         review = self.review("Implement size. Allowed scope: size in totals.py.")
