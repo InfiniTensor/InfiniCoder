@@ -38,14 +38,38 @@ def validate_cpu_script(script, workspace, state, mounts):
         raise UnsupportedCore("check script must be at most 1 MiB")
 
 
+# Set the limit in a fresh launcher. A preexec_fn is unsafe in threaded callers.
+# Only the already assembled namespace argv is executed, with no shell expansion.
+_LIMIT_ADDRESS_SPACE = """
+import os, resource, sys
+limit = int(sys.argv[1])
+soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+limit = min(n for n in (limit, soft, hard) if n != resource.RLIM_INFINITY)
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
 class CpuExecution(NativeSandboxExecution):
     """Only system/runtime files and /workspace are exposed;no host-root bind."""
 
     identity = "packaged_linux_CPU_bwrap_v1;private_network_pid;explicit_runtime_mounts"
 
     def __init__(
-        self, scratch, *, trials=False, task_environment="command-private", python_environment=None
+        self,
+        scratch,
+        *,
+        trials=False,
+        task_environment="command-private",
+        python_environment=None,
+        command_address_space_bytes=8 * 1024**3,
     ):
+        if type(command_address_space_bytes) is not int or not (
+            64 * 1024**2 <= command_address_space_bytes < 2**63
+        ):
+            raise ValueError("command address space must be at least 64 MiB and fit in int64")
+        self.command_address_space_bytes = command_address_space_bytes
+        self.identity += f";command_as={command_address_space_bytes}"
         self.program = shutil.which("bwrap")
         self.runtime = Path(python_environment or sys.prefix).resolve()
         self.explicit_runtime = python_environment is not None
@@ -61,6 +85,19 @@ class CpuExecution(NativeSandboxExecution):
 
     def mounts(self):
         return cpu_mounts(self.runtime)
+
+    def command_argv(self, argv):
+        if not self.program or not argv or argv[0] != self.program:
+            raise UnsupportedCore("expected the configured CPU namespace launcher")
+        return [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            _LIMIT_ADDRESS_SPACE,
+            str(self.command_address_space_bytes),
+            *argv,
+        ]
 
     def builder(self, workspace, command):
         if self.program is None:
@@ -144,7 +181,7 @@ class CpuExecution(NativeSandboxExecution):
                 )
         if self.checked != Path(request.workspace).resolve():
             probe = run_process(
-                self.builder(request.workspace, ["/bin/true"]),
+                self.command_argv(self.builder(request.workspace, ["/bin/true"])),
                 request.workspace,
                 timeout=5,
                 max_output=2000,

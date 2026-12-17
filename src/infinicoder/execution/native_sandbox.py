@@ -50,6 +50,10 @@ class NativeSandboxExecution:
     command_limit = 1800
     candidate_branch_capability = "fresh_scratch_readonly_historical_A_v1"
 
+    def command_argv(self, argv):
+        """Apply launch limits after all namespace bindings have been checked."""
+        return argv
+
     def __init__(
         self,
         sandbox_argv,
@@ -374,6 +378,8 @@ class NativeSandboxExecution:
                     remaining_at_start=remaining,
                     scratch=str(active_scratch),
                 )
+                if getattr(self, "command_address_space_bytes", None) is not None:
+                    record["command_address_space_bytes"] = self.command_address_space_bytes
                 if self.task_environment == "task-private":
                     record["task_environment"] = "task-private;temporary files persist;fresh shell"
                 if inner.candidate_branch is not None:
@@ -389,7 +395,7 @@ class NativeSandboxExecution:
                 try:
                     # Launch only the validated sandbox argv, without a host shell.
                     process = run_process(
-                        argv,
+                        self.command_argv(argv),
                         cwd=str(workspace),
                         timeout=limit,
                         env=inner.config.env,

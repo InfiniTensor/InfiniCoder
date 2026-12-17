@@ -32,6 +32,8 @@ for case in json.loads(sys.argv[3]):
         args[i] = SinglePass(args[i])
     try:
         value = fn(*args)
+    except MemoryError:
+        raise
     except Exception as exc:
         row = {'raises': type(exc).__name__}
     else:
@@ -84,7 +86,9 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
-    result = run_process(argv, root, min(3, remaining), 4096, spool_cap=16384)
+    result = run_process(
+        execution.command_argv(argv), root, min(3, remaining), 4096, spool_cap=16384
+    )
     lines = result.output.splitlines()
     if result.timed_out or result.exit_code or len(lines) != len(cases):
         return {"status": "unavailable", "endpoint": endpoint}

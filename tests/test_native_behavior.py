@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -33,6 +34,28 @@ class BehaviorReviewTests(unittest.TestCase):
     def test_ambiguous_targets_do_not_start_checks(self):
         self.assertIsNone(self.review("Keep interfaces of layout.size and totals.size."))
         self.assertIsNone(self.review("Preserve public interfaces."))
+
+    def test_diagnostic_limit_is_local_to_the_sandbox(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        import resource
+
+        parent = resource.getrlimit(resource.RLIMIT_AS)
+        limit = 128 * 1024**2
+        request = SimpleNamespace(workspace=self.root, state_dir=self.root.parent / "state")
+        execution = CpuExecution(self.root.parent / "scratch", command_address_space_bytes=limit)
+        with execution.open(request, time.monotonic() + 30) as env:
+            failed = env.execute({"command": "python -c 'bytearray(256 * 1024**2)'"})
+            self.assertNotEqual(failed["returncode"], 0)
+            self.assertIn("MemoryError", failed["output"])
+            ok = env.execute({"command": "python -c 'print(2+2)'"})
+            self.assertEqual(ok["returncode"], 0)
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), parent)
+        records = (request.state_dir / "native-execution.jsonl").read_text().splitlines()
+        self.assertEqual(
+            [json.loads(line)["command_address_space_bytes"] for line in records], [limit, limit]
+        )
 
     def test_ordinary_work_is_uninterrupted_without_evidence(self):
         review = self.review("Fix layout.size. Keep the public interface.")

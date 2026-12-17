@@ -131,6 +131,10 @@ Public tests: tests/test_total.py
 最多检查三个行为版本，反馈两次，记录见 `native_result.behavior_reviews`。
 未确认的结果不改变提交，最终验收仍由调用方负责。
 
+Linux `CpuExecution` 的普通命令和只读样例检查默认对每个进程设置 8 GiB 虚拟地址空间上限。
+子进程继承该上限，更低的宿主限制仍生效。大规模构建可在构造适配器时通过
+`command_address_space_bytes` 调整。这个限制不约束进程树的内存总量，也不改变独立终验的配置。
+
 普通循环默认保留原始历史。只有完整请求首次超过输入预算时，`compact_history` 才启动恢复，
 后续请求保留任务和可容纳的近期操作。`normalize_listings` 默认关闭，显式开启后会在普通
 目录列表中替换时间戳，首次超限前也生效。
