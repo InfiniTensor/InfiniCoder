@@ -51,10 +51,12 @@ class BehaviorReviewTests(unittest.TestCase):
             self.assertIn("MemoryError", failed["output"])
             ok = env.execute({"command": "python -c 'print(2+2)'"})
             self.assertEqual(ok["returncode"], 0)
+            pipeline = env.execute({"command": 'yes | head -n1; echo "${PIPESTATUS[@]}"'})
+            self.assertEqual(pipeline["output"].splitlines(), ["y", "141 0"])
         self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), parent)
         records = (request.state_dir / "native-execution.jsonl").read_text().splitlines()
         self.assertEqual(
-            [json.loads(line)["command_address_space_bytes"] for line in records], [limit, limit]
+            [json.loads(line)["command_address_space_bytes"] for line in records], [limit] * 3
         )
 
     def test_ordinary_work_is_uninterrupted_without_evidence(self):

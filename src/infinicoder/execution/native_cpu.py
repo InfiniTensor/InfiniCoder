@@ -41,11 +41,15 @@ def validate_cpu_script(script, workspace, state, mounts):
 # Set the limit in a fresh launcher. A preexec_fn is unsafe in threaded callers.
 # Only the already assembled namespace argv is executed, with no shell expansion.
 _LIMIT_ADDRESS_SPACE = """
-import os, resource, sys
+import os, resource, signal, sys
 limit = int(sys.argv[1])
 soft, hard = resource.getrlimit(resource.RLIMIT_AS)
 limit = min(n for n in (limit, soft, hard) if n != resource.RLIM_INFINITY)
 resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+# Match subprocess.Popen(restore_signals=True) after the Python launcher.
+for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
 os.execv(sys.argv[2], sys.argv[2:])
 """
 
