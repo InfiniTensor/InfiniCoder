@@ -37,8 +37,9 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIsNone(self.review("Preserve public interfaces."))
 
     def test_diagnostic_limit_is_local_to_the_sandbox(self):
-        from namespace_support import require_namespace
+        from namespace_support import require_namespace, require_native_text
 
+        require_native_text()
         require_namespace()
         import resource
 
@@ -68,8 +69,9 @@ class BehaviorReviewTests(unittest.TestCase):
 
     @contextmanager
     def isolated(self):
-        from namespace_support import require_namespace
+        from namespace_support import require_namespace, require_native_text
 
+        require_native_text()
         require_namespace()
         review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
         request = review.request

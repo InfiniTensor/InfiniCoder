@@ -194,6 +194,9 @@ class DeliveryTests(unittest.TestCase):
         self.run_delivery(KeyboardInterrupt(), cancelled=True)
 
     def run_delivery(self, interruption=None, cancelled=False):
+        from namespace_support import require_native_text
+
+        require_native_text()
         from infinicoder.app.native_api import run_native
         from infinicoder.execution.native_sandbox import NativeSandboxExecution
         from infinicoder.runtime.agent_execution import ModelBinding
