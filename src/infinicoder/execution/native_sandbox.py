@@ -116,7 +116,7 @@ class NativeSandboxExecution:
         self.validate(request)
         self.scratch.mkdir(mode=0o700)
         scratch = self.scratch.resolve()
-        workspace = Path(request.workspace).resolve()
+        original_workspace = workspace = Path(request.workspace).resolve()
         builder = self.sandbox_argv
         log = Path(request.state_dir) / "native-execution.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +127,36 @@ class NativeSandboxExecution:
             history_archive = None
             candidate_branch = None
             behavior_plan_evidence = None
+
+            @contextmanager
+            def bind_repair(inner, draft):
+                """Keep the original command budget and log while editing a private copy."""
+                nonlocal workspace
+                state = Path(request.state_dir).resolve()
+                if (
+                    self.task_environment != "command-private"
+                    or workspace != original_workspace
+                    or draft.parent.parent != state
+                    or not draft.parent.name.startswith("repair-")
+                    or draft.name != "source"
+                    or not draft.is_dir()
+                    or draft.resolve() != draft
+                    or any(
+                        x is not None
+                        for x in (
+                            inner.candidate_branch,
+                            inner.code_client,
+                            inner.history_archive,
+                            inner.behavior_plan_evidence,
+                        )
+                    )
+                ):
+                    raise UnsupportedCore("expected an isolated task-owned repair checkout")
+                original, workspace = workspace, draft
+                try:
+                    yield
+                finally:
+                    workspace = original
 
             def implementation_workspace_binding(inner):
                 """Describe the same live source mount used by ordinary commands.
@@ -380,6 +410,8 @@ class NativeSandboxExecution:
                 )
                 if getattr(self, "command_address_space_bytes", None) is not None:
                     record["command_address_space_bytes"] = self.command_address_space_bytes
+                if workspace != original_workspace:
+                    record["behavior_repair"] = True
                 if self.task_environment == "task-private":
                     record["task_environment"] = "task-private;temporary files persist;fresh shell"
                 if inner.candidate_branch is not None:
