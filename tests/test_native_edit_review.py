@@ -97,6 +97,24 @@ class EditReviewTests(unittest.TestCase):
         for step in (5, 6, 7, 8):
             self.assertEqual(rule.review(proposal, step, can_retry=True).stop, step == 8)
 
+    def test_repeat_advice_requires_same_chain_and_complete_definition(self):
+        self.bridge.write_text("from .impl import total\n")
+        source = self.root / "service/impl.py"
+        source.write_text("def total(x): return x\n")
+        proposal = {"command": "cat > client.py <<'END'\ndef total(x): return x+1\nEND"}
+        rule = self.reviewer(self.task)
+        self.assertEqual(rule.review(proposal, 1, can_retry=True).reason, "forwarding_interface")
+        self.assertIsNone(rule.review(overwrite("client.py"), 2, can_retry=True))
+        self.assertIsNone(rule.review(proposal, 3, can_retry=False))
+        decision = rule.review(proposal, 4, can_retry=True)
+        self.assertEqual(decision.reason, "repeated_wrapper_overwrite")
+        self.assertIn("service/impl.py", decision.guidance)
+        self.assertIsNone(rule.review(proposal, 5, can_retry=True))
+        rule = self.reviewer(self.task)
+        self.assertIsNotNone(rule.review(proposal, 1, can_retry=True))
+        source.write_text("def total(x): return x+1\n")
+        self.assertIsNone(rule.review(proposal, 2, can_retry=True))
+
     def test_ambiguous_or_cyclic_forwarders_do_not_trigger(self):
         for source in (
             "from client import total\n",
