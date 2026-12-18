@@ -2,7 +2,7 @@ import json
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -74,9 +74,14 @@ class BehaviorReviewTests(unittest.TestCase):
         review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
         request = review.request
         request.state_dir = self.root.parent / "state"
+        request.budget = SimpleNamespace(max_model_calls=20)
+        request.model_profile = SimpleNamespace(output_reserve=1024)
+        request.transport_adapter = SimpleNamespace(
+            remaining_physical_calls=lambda: 18, limit_request=lambda **kwargs: nullcontext()
+        )
         with request.execution_adapter.open(request, review.deadline) as env:
             editor = NativeEditReview(request.spec, self.root, review.deadline)
-            agent = SimpleNamespace(env=env, edit_review=editor, progress=None)
+            agent = SimpleNamespace(env=env, edit_review=editor, progress=None, n_calls=2)
             with review.protect(agent):
                 self.assertIn("failed twice", review.observe(2, submitting=True))
                 self.assertNotEqual(review.root, self.root)
@@ -84,6 +89,18 @@ class BehaviorReviewTests(unittest.TestCase):
                 yield review, env
             self.assertEqual(editor.workspace, self.root)
             self.assertEqual(review.root, self.root)
+
+    def test_second_hint_does_not_refresh_the_shared_repair_allowance(self):
+        with self.isolated() as (review, env):
+            transport = review.request.transport_adapter
+            self.assertFalse(review.repair_exhausted())
+            transport.remaining_physical_calls = lambda: 15
+            env.execute({"command": "echo 'def size(values): return -1' > totals.py"})
+            self.assertIn("failed twice", review.observe(5, submitting=True))
+            transport.remaining_physical_calls = lambda: 14
+            self.assertTrue(review.repair_exhausted())
+            self.assertEqual([e["call_limit"] for e in review.events if "call_limit" in e], [4])
+        self.assertEqual(review.events[-1]["status"], "repair_discarded")
 
     def test_only_verified_source_is_published(self):
         before = self.source.read_bytes()

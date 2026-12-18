@@ -158,6 +158,9 @@ class BehaviorReview:
         self.root = request.workspace
         self.trial = None
 
+    def repair_exhausted(self):
+        return self.trial is not None and self.trial.exhausted()
+
     @contextmanager
     def protect(self, agent):
         """Arm isolation lazily, after a reproducible failure at submission."""
