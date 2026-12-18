@@ -42,14 +42,27 @@ class RepairTrial(ExitStack):
         self.original = Workspace(review.root, [review.target.path], preserve_mode=True)
         self.draft = None
 
+    def exhausted(self):
+        if self.draft is None:
+            return False
+        remaining = self.review.request.transport_adapter.remaining_physical_calls()
+        return remaining <= self.floor or self.agent.n_calls >= self.stop_at
+
     def begin(self, evidence, digest):
         if self.draft is not None:
-            return True
+            return not self.exhausted()
         review = self.review
         target = review.target
         if not target.scope and not review.cases:
             return False
         if target.path in review.protected:
+            return False
+        request = review.request
+        transport = request.transport_adapter
+        available = transport.remaining_physical_calls()
+        limit = min(12, request.budget.max_model_calls // 5, available)
+        if limit < 2:
+            review.events.append(dict(status="repair_skipped", reason="budget"))
             return False
         deadline = min(review.deadline - 5, time.monotonic() + 2)
         state = Path(review.request.state_dir).resolve()
@@ -66,6 +79,15 @@ class RepairTrial(ExitStack):
         ):
             review.events.append(dict(status="repair_skipped", reason="source_changed"))
             return False
+        self.floor = available - limit
+        self.stop_at = self.agent.n_calls + limit
+        self.enter_context(
+            transport.limit_request(
+                output_tokens=request.model_profile.output_reserve,
+                absolute_deadline=review.deadline,
+                max_physical_calls=limit,
+            )
+        )
         self.enter_context(self.agent.env.bind_repair(draft))
         for obj, attr in (
             (review, "root"),
@@ -78,7 +100,9 @@ class RepairTrial(ExitStack):
         self.draft = draft
         self.revision = revision
         self.digest = digest
-        review.events.append(dict(status="repair_isolated", revision=revision, before=digest))
+        review.events.append(
+            dict(status="repair_isolated", revision=revision, before=digest, call_limit=limit)
+        )
         return True
 
     def finish(self):
