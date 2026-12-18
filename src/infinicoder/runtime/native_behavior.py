@@ -4,6 +4,7 @@ import ast
 import json
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from infinicoder.analysis.qualified_symbols import forwarding_chain
@@ -107,7 +108,11 @@ class BehaviorReview:
 
     @classmethod
     def bind(cls, request, review, deadline):
-        if review is None or not isinstance(request.execution_adapter, CpuExecution):
+        if (
+            review is None
+            or not isinstance(request.execution_adapter, CpuExecution)
+            or request.execution_adapter.task_environment != "command-private"
+        ):
             return None
         target = locate_target(review, request.spec.task)
         if not target:
@@ -150,6 +155,21 @@ class BehaviorReview:
         self.repairs = 0
         self.checks = 0
         self.warned = set()
+        self.root = request.workspace
+        self.trial = None
+
+    @contextmanager
+    def protect(self, agent):
+        """Arm isolation lazily, after a reproducible failure at submission."""
+        from infinicoder.runtime.behavior_repair import RepairTrial
+
+        with RepairTrial(self, agent) as trial:
+            self.trial = trial
+            try:
+                yield
+                trial.finish()
+            finally:
+                self.trial = None
 
     def _check(self, revision):
         if not self.cases or self.checks >= 3:
@@ -160,7 +180,7 @@ class BehaviorReview:
         def probe():
             return check_endpoint(
                 self.request.execution_adapter,
-                self.request.workspace,
+                self.root,
                 self.target.entry,
                 self.cases,
                 deadline,
@@ -172,7 +192,7 @@ class BehaviorReview:
             return None
         if (
             probe() != result
-            or Workspace(self.request.workspace).revision(deadline=deadline) != revision
+            or Workspace(self.root).revision(deadline=deadline) != revision
         ):
             self.events.append(dict(revision=revision, status="unconfirmed"))
             return None
@@ -200,7 +220,7 @@ class BehaviorReview:
 
     def _observe(self, call):
         target = self.target
-        root = self.request.workspace
+        root = self.root
         raw = source_bytes(root, target.path)
         digest = sha256(raw)
         changed = digest != target.chain[-1][2]
@@ -251,6 +271,8 @@ class BehaviorReview:
             )
         )
         if not reason or self.repairs >= 2 or reason in self.warned:
+            return None
+        if self.trial is not None and not self.trial.begin(revision, digest):
             return None
         self.warned.add(reason)
         self.repairs += 1

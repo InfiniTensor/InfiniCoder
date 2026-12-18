@@ -2,6 +2,7 @@ import json
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -64,6 +65,67 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIsNone(review.observe(1))
         self.assertIsNone(review.observe(2, submitting=True))
         self.assertEqual(review.events, [])
+
+    @contextmanager
+    def isolated(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
+        request = review.request
+        request.state_dir = self.root.parent / "state"
+        with request.execution_adapter.open(request, review.deadline) as env:
+            editor = NativeEditReview(request.spec, self.root, review.deadline)
+            agent = SimpleNamespace(env=env, edit_review=editor, progress=None)
+            with review.protect(agent):
+                self.assertIn("failed twice", review.observe(2, submitting=True))
+                self.assertNotEqual(review.root, self.root)
+                self.assertEqual(editor.workspace, review.root)
+                yield review, env
+            self.assertEqual(editor.workspace, self.root)
+            self.assertEqual(review.root, self.root)
+
+    def test_only_verified_source_is_published(self):
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env):
+            result = env.execute(
+                {"command": "echo 'def size(values): return len(values)' > totals.py; touch note"}
+            )
+            self.assertEqual(result["returncode"], 0)
+            self.assertEqual(self.source.read_bytes(), before)
+            self.assertIsNone(review.observe(4, submitting=True))
+        self.assertEqual(review.events[-1]["status"], "repair_published")
+        self.assertIn("len(values)", self.source.read_text())
+        self.assertFalse((self.root / "note").exists())
+
+    def test_modified_facade_cannot_approve_a_broken_implementation(self):
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env):
+            env.execute(
+                {
+                    "command": "echo 'def size(v): return 1' > layout.py; "
+                    "echo 'def size(v): return -1' > totals.py"
+                }
+            )
+        self.assertEqual(review.events[-1]["reason"], "mismatch")
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual(self.api.read_text(), "from totals import size\n")
+
+    def test_changed_source_invalidates_the_trial(self):
+        with self.isolated() as (review, env):
+            env.execute({"command": "echo 'def size(values): return len(values)' > totals.py"})
+            self.source.write_text("def size(values): return 42\n")
+        self.assertEqual(review.events[-1]["reason"], "source_changed")
+        self.assertIn("42", self.source.read_text())
+
+    def test_interruption_discards_the_checkout(self):
+        before = self.source.read_bytes()
+        with self.assertRaises(KeyboardInterrupt), self.isolated() as (review, env):
+            draft = review.root
+            env.execute({"command": "echo 'def size(values): return 1' > totals.py"})
+            raise KeyboardInterrupt
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertFalse(draft.exists())
 
     def test_function_boundary_only_checked_on_submit(self):
         review = self.review("Implement size. Allowed scope: size in totals.py.")

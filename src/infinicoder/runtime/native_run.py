@@ -340,6 +340,8 @@ class NativeRunCore:
                                 and request.context_adapter is None
                                 and request.planning_adapter is None
                                 and scope_adapter is None
+                                and public_operation is None
+                                and repair is None
                                 and mode == "caller_verbatim"
                                 and request.budget.max_model_calls >= 6
                                 and callable(
@@ -418,7 +420,11 @@ class NativeRunCore:
                                     )
                                 else:
                                     coding = True
-                                    result = agent.run(task)
+                                    if agent.behavior is None:
+                                        result = agent.run(task)
+                                    else:
+                                        with agent.behavior.protect(agent):
+                                            result = agent.run(task)
                                     coding = False
                                     coding_complete = True
                     # A disconnected public client may still have a running check.

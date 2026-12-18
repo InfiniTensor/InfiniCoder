@@ -1,0 +1,127 @@
+"""Isolate a post-submission repair without starting a second agent loop."""
+
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os
+import time
+
+from infinicoder.execution.native_delivery import source_bytes
+from infinicoder.execution.workspace_tools import Workspace, sha256
+from infinicoder.verification.behavior_examples import check_endpoint
+from infinicoder.verification.verification import SNAPSHOT_IGNORE, Snapshot
+
+
+def _checkout(root, destination, deadline):
+    """Limit speculative copies to small, ordinary source trees."""
+    remaining = 16 * 1024**2
+    entries = 2048
+    for folder, dirs, files in os.walk(root):
+        ignored = SNAPSHOT_IGNORE(folder, dirs + files)
+        dirs[:] = [d for d in dirs if d not in ignored]
+        for name in dirs + files:
+            if name in ignored:
+                continue
+            entries -= 1
+            path = Path(folder, name)
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise ValueError("unsupported repair tree")
+            remaining -= path.stat().st_size
+            if remaining < 0 or entries < 0 or time.monotonic() >= deadline:
+                raise ValueError("repair checkout exceeds budget")
+    return Snapshot(root, destination).dir
+
+
+class RepairTrial(ExitStack):
+    """The original submission stays in place until one verified atomic write."""
+
+    def __init__(self, review, agent):
+        super().__init__()
+        self.review = review
+        self.agent = agent
+        self.original = Workspace(review.root, [review.target.path], preserve_mode=True)
+        self.draft = None
+
+    def begin(self, evidence, digest):
+        if self.draft is not None:
+            return True
+        review = self.review
+        target = review.target
+        if not target.scope and not review.cases:
+            return False
+        if target.path in review.protected:
+            return False
+        deadline = min(review.deadline - 5, time.monotonic() + 2)
+        state = Path(review.request.state_dir).resolve()
+        folder = self.enter_context(TemporaryDirectory(dir=state, prefix="repair-"))
+        self.folder = Path(folder)
+        draft = _checkout(self.original.root, self.folder / "source", deadline)
+        revision = self.original.revision(deadline=deadline)
+        if (
+            (not target.scope and revision != evidence)
+            or Workspace(draft).revision(deadline=deadline) != revision
+            or sha256(source_bytes(draft, target.path)) != digest
+            or any(sha256(source_bytes(draft, p)) != h for p, _, h in target.chain[:-1])
+            or time.monotonic() >= deadline
+        ):
+            review.events.append(dict(status="repair_skipped", reason="source_changed"))
+            return False
+        self.enter_context(self.agent.env.bind_repair(draft))
+        for obj, attr in (
+            (review, "root"),
+            (self.agent.edit_review, "workspace"),
+            (self.agent.progress, "workspace"),
+        ):
+            if obj is not None:
+                self.callback(setattr, obj, attr, getattr(obj, attr))
+                setattr(obj, attr, draft)
+        self.draft = draft
+        self.revision = revision
+        self.digest = digest
+        review.events.append(dict(status="repair_isolated", revision=revision, before=digest))
+        return True
+
+    def finish(self):
+        if self.draft is None:
+            return
+        try:
+            result = self._select()
+        except (ValueError, OSError, SyntaxError, RecursionError, OverflowError) as exc:
+            result = dict(status="repair_discarded", reason=type(exc).__name__)
+        self.review.events.append(dict(original_revision=self.revision, **result))
+
+    def _select(self):
+        review = self.review
+        target = review.target
+        deadline = min(review.deadline - 1, time.monotonic() + 8)
+        data = source_bytes(self.draft, target.path)
+        if sha256(data) == self.digest:
+            return dict(status="repair_discarded", reason="unchanged")
+        if self.original.revision(deadline=deadline) != self.revision:
+            return dict(status="repair_discarded", reason="source_changed")
+        # Never validate against edited tests, altered imports or draft-only helpers.
+        clean = _checkout(self.original.root, self.folder / "verify", deadline)
+        overlay = Workspace(clean, [target.path], preserve_mode=True)
+        if overlay.revision(deadline=deadline) != self.revision:
+            return dict(status="repair_discarded", reason="stale_checkout")
+        overlay.replace_source(target.path, self.digest, data, deadline=deadline)
+        compile(data, target.path, "exec", dont_inherit=True)
+        if target.scope:
+            from infinicoder.runtime.native_behavior import _function_scope
+
+            body, rest = _function_scope(data, target.chain[-1][1])
+            if body == target.scope[0] or rest != target.scope[1]:
+                return dict(status="repair_discarded", reason="scope")
+        else:
+            for _ in range(2):
+                result = check_endpoint(
+                    review.request.execution_adapter, clean, target.entry, review.cases, deadline
+                )
+                if result["status"] != "matched":
+                    return dict(status="repair_discarded", reason=result["status"])
+        if self.original.revision(deadline=deadline) != self.revision:
+            return dict(status="repair_discarded", reason="source_changed")
+        edit = self.original.replace_source(target.path, self.digest, data, deadline=deadline)
+        return dict(
+            status="repair_published", check="scope" if target.scope else "examples", **edit
+        )
