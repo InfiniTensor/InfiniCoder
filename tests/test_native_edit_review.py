@@ -64,6 +64,12 @@ class EditReviewTests(unittest.TestCase):
         ):
             self.assertIsNone(rule.review({"command": cmd}, 2, can_retry=True))
 
+    def test_qualified_symbol_is_not_a_file_restriction(self):
+        rule = self.reviewer("Only edit billing.total. Preserve public interfaces.")
+        self.assertFalse(rule.sources)
+        self.assertIsNone(rule.review(overwrite("billing.py"), 1, can_retry=True))
+        self.assertEqual(self.reviewer("Only edit client.py.").sources, ("client.py",))
+
     def test_scope_distinguishes_project_edits_scratch_and_requested_artifacts(self):
         rule = self.reviewer("Only edit service/impl.py.", required_artifacts=["result.json"])
         for path in ("service/impl.py", "/tmp/check.py", "result.json"):

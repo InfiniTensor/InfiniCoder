@@ -312,6 +312,12 @@ class NativeLoopPolicy:
     review_edits: bool = True
     verify_behavior: bool = True
 
+    @classmethod
+    def baseline(cls):
+        return cls(
+            compact_history=False, detect_stalls=False, review_edits=False, verify_behavior=False
+        )
+
     def __post_init__(self):
         for name, enabled in vars(self).items():
             if type(enabled) is not bool:
@@ -532,8 +538,12 @@ def validate_runtime_request(request, runtime):
         "candidate_search",
         "implementation_proposal",
         "analogy_repair",
+        "delivery_path",
+        "draft_factory",
     )
-    if any(getattr(request, name) is not None for name in native):
+    if request.loop_policy != NativeLoopPolicy() or any(
+        getattr(request, name) is not None for name in native
+    ):
         raise UnsupportedCore(
             "Runtime cannot silently ignore Native adapters;use the caller Runtime client,executor and verifier"
         )

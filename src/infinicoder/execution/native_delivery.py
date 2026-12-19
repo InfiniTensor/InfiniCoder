@@ -11,7 +11,7 @@ from infinicoder.runtime.agent_execution import (
     validate_native_request,
     validate_observation_path,
 )
-from infinicoder.verification.verification import Snapshot
+from infinicoder.verification.verification import Snapshot, public_report_status
 
 
 def source_bytes(root, path):
@@ -35,6 +35,8 @@ class FileDelivery:
         self.reserve = min(180.0, request.budget.wall_seconds * 0.2)
         self.coding_deadline = deadline - self.reserve
         self.checkpoint = None
+        self.incomplete = False
+        self._partial = None
         self.recovery = None
         self._pre_recovery = None
         self.request = request
@@ -68,19 +70,33 @@ class FileDelivery:
             self.draft = replace(draft, loop_policy=request.loop_policy)
 
     def observe(self, action, output):
-        """Only a completed action can supply a candidate for interrupted delivery."""
+        """Never let a later read turn a timed-out write into a completed edit."""
         self.checkpoint = None
         ordinary = self.recovery is not None and self.recovery.failure is None
         if ordinary:
             self._pre_recovery = None
-        if output.get("exception_info") or output.get("returncode") is None:
-            return
+        code = output.get("returncode")
         try:
             data = source_bytes(self.draft.workspace, self.path)
         except (OSError, ValueError, UnsupportedCore):
+            self.incomplete = True
             return  # A tool may temporarily remove or replace the target.
+        digest = sha256(data)
+        if (
+            output.get("exception_info")
+            or output.get("timed_out")
+            or type(code) is not int
+            or code < 0
+        ):
+            self.incomplete = True
+            self._partial = digest
+            return
+        if digest == self._partial:
+            return
+        self.incomplete = False
+        self._partial = None
         if data != self.before:
-            self.checkpoint = sha256(data)
+            self.checkpoint = digest
             if ordinary:
                 self._pre_recovery = data
 
@@ -119,7 +135,7 @@ class FileDelivery:
                 code, report = checker.probe_source(source, cutoff)
                 if time.monotonic() >= cutoff:
                     raise TimeoutError("comparison timeout")
-                result = _public_status(code, report)
+                result = public_report_status(code, report)
                 record["checks"].append(dict(source=sha256(source), status=result))
                 if result != expected:
                     return data, record
@@ -148,7 +164,7 @@ class FileDelivery:
 
         self._check_origin()
         data = source_bytes(self.draft.workspace, self.path)
-        if recovery and sha256(data) != self.checkpoint:
+        if self.incomplete or (recovery and sha256(data) != self.checkpoint):
             raise ValueError("no current completed edit for interrupted delivery")
         data, comparison = self._select(data)
         clean = Snapshot(self.request.workspace, self.directory / "delivery")
@@ -178,21 +194,3 @@ class FileDelivery:
             recovery=recovery,
             reserved_seconds=self.reserve,
         )
-
-
-def _public_status(code, report):
-    """Only explicit, nonempty structured results may overturn a later edit."""
-    if not isinstance(report, dict):
-        return "unknown"
-    passed, failed, errors, skipped = (
-        report.get(key, 0) for key in ("passed", "failed", "error", "skipped")
-    )
-    if any(type(n) is not int or n < 0 for n in (passed, failed, errors, skipped)):
-        return "unknown"
-    if errors or report.get("collection_error") or report.get("zero_tests"):
-        return "unknown"
-    if code == 1 and report.get("status") == "failed" and failed:
-        return "failed"
-    if code == 0 and report.get("status") == "passed" and passed and not failed:
-        return "passed"
-    return "unknown"

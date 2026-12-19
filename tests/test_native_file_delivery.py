@@ -97,6 +97,23 @@ class DeliveryTests(unittest.TestCase):
             self.delivery.verify()
         self.assertEqual(self.source.read_bytes(), b"old")
 
+    def test_runtime_rejects_native_delivery_contract(self):
+        from infinicoder.runtime.agent_execution import UnsupportedCore, validate_runtime_request
+
+        request = replace(self.delivery.request, acceptance_adapter=None)
+        with self.assertRaises(UnsupportedCore):
+            validate_runtime_request(request, object())
+        with self.assertRaises(UnsupportedCore):
+            validate_runtime_request(replace(request, delivery_path=None, draft_factory=Mock()), object())
+
+    def test_read_cannot_certify_partial_bytes(self):
+        self.delivery.observe({}, dict(returncode=-1, exception_info="timeout"))
+        self.delivery.observe({}, dict(returncode=0))
+        with self.assertRaisesRegex(ValueError, "completed edit"):
+            self.delivery.verify()
+        self.check.verify.assert_not_called()
+        self.assertEqual(self.source.read_bytes(), b"old")
+
     def test_recovery_compares_the_same_public_check_before_one_final(self):
         from namespace_support import require_namespace
         from infinicoder.memory.native_window import NativeWindow
@@ -193,7 +210,18 @@ class DeliveryTests(unittest.TestCase):
     def test_cancel_after_edit_does_not_publish(self):
         self.run_delivery(KeyboardInterrupt(), cancelled=True)
 
-    def run_delivery(self, interruption=None, cancelled=False):
+    @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
+    def test_last_command_timeout_blocks_publication_even_at_step_limit(self):
+        self.run_delivery(partial=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Native loop")
+    def test_local_window_overflow_keeps_completed_edit_for_final(self):
+        from infinicoder.memory.native_memory import MemoryCapacityError
+
+        result = self.run_delivery(MemoryCapacityError("no room"))
+        self.assertEqual(result.native_result["delivery"]["recovery"], "context_overflow")
+
+    def run_delivery(self, interruption=None, cancelled=False, partial=False):
         from namespace_support import require_native_text
 
         require_native_text()
@@ -228,6 +256,8 @@ class DeliveryTests(unittest.TestCase):
                     def execute(self, action, **kwargs):
                         (request.workspace / "x.py").touch()
                         (request.workspace / "api.py").write_bytes(b"new")
+                        if partial:
+                            return dict(output="", returncode=-1, exception_info="command deadline exceeded")
                         if interruption is not None:
                             return dict(output="", returncode=0, exception_info="")
                         self._check_finished(
@@ -238,6 +268,7 @@ class DeliveryTests(unittest.TestCase):
 
         request = replace(
             self.delivery.request,
+            budget=CoreBudget(1 if partial else 3, 30, 10),
             execution_adapter=Execution(lambda *_: [], self.workspace.parent / "scratch"),
             transport_adapter=Adapter(),
             acceptance_adapter=Adapter(),
@@ -248,6 +279,12 @@ class DeliveryTests(unittest.TestCase):
             side_effect=[response, interruption],
         ):
             outcome = run_native(request)
+        if partial:
+            self.assertEqual(outcome.exit_reason, "LimitsExceeded")
+            self.assertIsNone(outcome.final_acceptance)
+            self.assertIn("completed edit", outcome.acceptance_error)
+            self.assertEqual(self.source.read_bytes(), b"old")
+            return
         if cancelled:
             self.assertEqual(outcome.exit_reason, "Interrupted")
             self.assertIsNone(outcome.final_acceptance)

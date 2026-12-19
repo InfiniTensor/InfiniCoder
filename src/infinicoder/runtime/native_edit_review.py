@@ -88,9 +88,20 @@ def write_target(command):
     return None
 
 
-def _source_scope(task):
+def _source_scope(task, workspace):
     """Accept explicit, unambiguous file declarations only as task guidance."""
-    groups = [[p] for p in _ONLY.findall(task)]
+    groups = []
+    for path in _ONLY.findall(task):
+        # A bare dotted identifier can designate a Python symbol, not a file.
+        if "/" not in path and re.fullmatch(r"\w+(?:\.\w+)+", path):
+            try:
+                if not (workspace / path).is_file() and not path.endswith(
+                    (".py", ".pyi", ".c", ".cpp", ".h", ".hpp", ".cu", ".rs", ".js", ".ts")
+                ):
+                    continue
+            except OSError:
+                continue
+        groups.append([path])
     for raw in _FILES.findall(task):
         try:
             groups.append(json.loads(raw))
@@ -121,7 +132,7 @@ class NativeEditReview:
         self.workspace = workspace
         self.deadline = deadline
         self.directories = tuple(spec.allowed_paths)
-        self.sources = () if self.directories else _source_scope(spec.task)
+        self.sources = () if self.directories else _source_scope(spec.task, workspace)
         self.protected = {_relative(a or b) for a, b in _PROTECTED.findall(spec.task)}
         self.protected.discard(None)
         self.artifacts = tuple(spec.required_artifacts)

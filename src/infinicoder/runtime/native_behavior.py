@@ -22,6 +22,7 @@ class BehaviorTarget:
     entry: str | None
     scope: tuple | None = None
     parameters: tuple | None = None
+    shared_module: str | None = None
 
     @property
     def path(self):
@@ -30,6 +31,20 @@ class BehaviorTarget:
     @property
     def implementation(self):
         return self.path[:-3].replace("/", ".") + "." + self.chain[-1][1]
+
+    def changed_forwarders(self, root):
+        changed = []
+        for path, _, digest in self.chain[:-1]:
+            if path in changed:
+                continue
+            raw = source_bytes(root, path)
+            if path == self.path:
+                # The implementation body shares the forwarding module.
+                if _function_scope(raw, self.chain[-1][1])[1] != self.shared_module:
+                    changed.append(path)
+            elif sha256(raw) != digest:
+                changed.append(path)
+        return changed
 
 
 def _function_scope(raw, name):
@@ -96,8 +111,15 @@ def locate_target(review, task):
                     matches.append(BehaviorTarget(chain, entry))
             if len(matches) == 1:
                 target = matches[0]
-                params = _parameters(read(target.path), target.chain[-1][1])
-                return BehaviorTarget(target.chain, target.entry, parameters=params)
+                raw = read(target.path)
+                name = target.chain[-1][1]
+                shared = any(p == target.path for p, _, _ in target.chain[:-1])
+                return BehaviorTarget(
+                    target.chain,
+                    target.entry,
+                    parameters=_parameters(raw, name),
+                    shared_module=_function_scope(raw, name)[1] if shared else None,
+                )
     except (ValueError, SyntaxError, OSError, RecursionError, StopIteration):
         return None
     return None
@@ -227,11 +249,7 @@ class BehaviorReview:
         raw = source_bytes(root, target.path)
         digest = sha256(raw)
         changed = digest != target.chain[-1][2]
-        wrappers = [
-            path
-            for path, _, original in target.chain[:-1]
-            if sha256(source_bytes(root, path)) != original
-        ]
+        wrappers = target.changed_forwarders(root)
         if target.scope:
             revision = digest
         else:

@@ -231,6 +231,20 @@ class SourceAnalogies(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 workspace.revision(deadline=1)
 
+    def test_incomplete_public_results_are_never_repair_evidence(self):
+        from infinicoder.search.analogy_repair import _cases
+        from infinicoder.verification.verification import parse_test_summary, public_report_status
+
+        for flag in ("collection_error", "zero_tests", "timed_out", "truncated", "errors"):
+            for ok in (False, True):
+                code, result = report(ok)
+                result[flag] = True
+                with self.subTest(flag=flag, ok=ok):
+                    self.assertEqual(public_report_status(code, result), "unknown")
+                    self.assertTrue(parse_test_summary(json.dumps(result))["error"])
+                    with self.assertRaises(ValueError):
+                        _cases(code, result)
+
     def test_inspection_requires_target_and_separate_checkers(self):
         public = self.request.state_dir / "public.py"
         final = self.request.state_dir / "final.py"

@@ -74,7 +74,7 @@ class RepairTrial(ExitStack):
             (not target.scope and revision != evidence)
             or Workspace(draft).revision(deadline=deadline) != revision
             or sha256(source_bytes(draft, target.path)) != digest
-            or any(sha256(source_bytes(draft, p)) != h for p, _, h in target.chain[:-1])
+            or target.changed_forwarders(draft)
             or time.monotonic() >= deadline
         ):
             review.events.append(dict(status="repair_skipped", reason="source_changed"))
@@ -93,6 +93,7 @@ class RepairTrial(ExitStack):
             (review, "root"),
             (self.agent.edit_review, "workspace"),
             (self.agent.progress, "workspace"),
+            (getattr(request, "context_adapter", None), "workspace"),
         ):
             if obj is not None:
                 self.callback(setattr, obj, attr, getattr(obj, attr))
@@ -137,6 +138,8 @@ class RepairTrial(ExitStack):
             if body == target.scope[0] or rest != target.scope[1]:
                 return dict(status="repair_discarded", reason="scope")
         else:
+            if target.changed_forwarders(clean):
+                return dict(status="repair_discarded", reason="forwarder_changed")
             for _ in range(2):
                 result = check_endpoint(
                     review.request.execution_adapter, clean, target.entry, review.cases, deadline

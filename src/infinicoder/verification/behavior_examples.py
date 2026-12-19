@@ -1,7 +1,6 @@
 """Read-only, bounded execution of public examples as data."""
 
 import json
-import math
 import time
 
 from infinicoder.execution.workspace_tools import run_process
@@ -36,9 +35,11 @@ for case in json.loads(sys.argv[3]):
         raise
     except Exception as exc:
         row = {'raises': type(exc).__name__}
+        matched = False
     else:
         row = {}
-        for metric in case['metrics']:
+        expected = case['metrics']
+        for metric in expected:
             if metric == 'expect':
                 row[metric] = value
             elif metric == 'length':
@@ -49,24 +50,17 @@ for case in json.loads(sys.argv[3]):
                 row[metric] = before != args
             elif metric == 'aliases_input':
                 row[metric] = any(value is a for a in args)
-    print(json.dumps(row, allow_nan=False))
+        # Compare before JSON can coerce tuples to lists or change mapping keys.
+        matched = all(bool(row[key] == wanted) for key, wanted in expected.items())
+    actual = {} if matched else row
+    try:
+        text = json.dumps(actual, allow_nan=False)
+        if len(text) > 768 or isinstance(actual.get("expect"), tuple):
+            raise ValueError
+    except (ValueError, TypeError, OverflowError):
+        actual = {k: repr(v)[:160] for k, v in row.items()}
+    print(json.dumps({'matched': matched, 'actual': actual}))
 """
-
-
-def _equal(actual, expected):
-    if type(actual) in (float, int) and type(expected) in (float, int):
-        if type(actual) is type(expected) is int:
-            return actual == expected
-        return math.isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-8)
-    if type(actual) is not type(expected):
-        return False
-    if isinstance(actual, list):
-        return len(actual) == len(expected) and all(_equal(x, y) for x, y in zip(actual, expected))
-    if isinstance(actual, dict):
-        return actual.keys() == expected.keys() and all(
-            _equal(actual[k], expected[k]) for k in actual
-        )
-    return actual == expected
 
 
 def check_endpoint(execution, root, endpoint, cases, deadline):
@@ -75,7 +69,7 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
     inputs = []
     for case in cases:
         data = {k: case[k] for k in ("args", "iterator") if k in case}
-        data["metrics"] = [k for k in case if k not in data]
+        data["metrics"] = {k: v for k, v in case.items() if k not in data}
         inputs.append(data)
     command = ["python", "-B", "-c", _RUN, module, name, json.dumps(inputs)]
     argv = execution.builder(root, command)
@@ -93,8 +87,9 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
     if result.timed_out or result.exit_code or len(lines) != len(cases):
         return {"status": "unavailable", "endpoint": endpoint}
     for case, line in zip(cases, lines):
-        actual = json.loads(line)
-        expected = {k: v for k, v in case.items() if k not in ("args", "iterator")}
-        if not _equal(actual, expected):
-            return dict(status="mismatch", endpoint=endpoint, case=case, actual=actual)
+        row = json.loads(line)
+        if not isinstance(row, dict) or type(row.get("matched")) is not bool:
+            return dict(status="unavailable", endpoint=endpoint)
+        if not row["matched"]:
+            return dict(status="mismatch", endpoint=endpoint, case=case, actual=row.get("actual"))
     return dict(status="matched", endpoint=endpoint)

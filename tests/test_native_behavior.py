@@ -36,6 +36,81 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIsNone(self.review("Keep interfaces of layout.size and totals.size."))
         self.assertIsNone(self.review("Preserve public interfaces."))
 
+    def test_shared_forwarder_pins_everything_except_the_implementation_body(self):
+        prefix = "def size(values): return count(values)\n"
+        self.api.write_text(prefix + "def count(values): return 0\n")
+        target = self.review("Fix layout.size. Preserve interfaces.").target
+        self.assertEqual(target.implementation, "layout.count")
+        self.api.write_text(prefix + "def count(values): return len(values)\n")
+        self.assertEqual(target.changed_forwarders(self.root), [])
+        self.api.write_text("def size(values): return 1\ndef count(values): return 0\n")
+        self.assertEqual(target.changed_forwarders(self.root), ["layout.py"])
+
+    def test_python_equality_survives_the_probe_transport(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        for value, expected, match in (
+            ("(1,)", "[1]", False),
+            ("1.0000001", "1.0", False),
+            ("1", "1.0", True),
+            ("[1]", "[1]", True),
+        ):
+            with self.subTest(value=value, expected=expected):
+                self.source.write_text(f"def size(values): return {value}\n")
+                review = self.review(
+                    f"Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == {expected}"
+                )
+                self.assertEqual(review.observe(1, submitting=True) is None, match)
+                status = "matched" if match else "mismatch"
+                self.assertIn(status, [event["status"] for event in review.events])
+
+    def test_solve_defers_a_failing_submission_and_verifies_the_repair(self):
+        from namespace_support import require_namespace, require_native_text
+        from infinicoder import ModelConfig, SolvePolicy, solve
+        from infinicoder.runtime.agent_execution import CoreBudget
+
+        require_native_text()
+        require_namespace()
+
+        class Counter:
+            identity = "scripted"
+
+            def __call__(self, messages, remaining):
+                return len(json.dumps(messages))
+
+        def reply(command):
+            return dict(role="assistant", content=command, extra=dict(actions=[dict(command=command)]))
+
+        submit = reply("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")
+        repair = reply("echo 'def size(values): return len(values)' > totals.py; touch scratch")
+        final = self.root.parent / "final.py"
+        final.write_text("import layout\nassert layout.size([3, 4]) == 2\nprint('1 passed')\n")
+        task = TaskSpec("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
+        for enhanced in (False, True):
+            with self.subTest(enhanced=enhanced), patch(
+                "infinicoder.models.native_transport.LocalChatCounter", return_value=Counter()
+            ), patch(
+                "infinicoder.models.infinilm_client.InfiniLMTextModel.query",
+                side_effect=[submit, repair, submit],
+            ):
+                result = solve(
+                    task, self.root, self.root.parent / f"state-{enhanced}",
+                    policy=SolvePolicy(backend="native", enhancements=enhanced),
+                    model_config=ModelConfig("http://127.0.0.1:1/v1", "scripted", max_output_tokens=512),
+                    budget=CoreBudget(15, 60, 10), tokenizer_path="unused", check_script=final,
+                )
+                self.assertEqual(result.success, enhanced, result)
+                self.assertEqual(result.agent_calls, 3 if enhanced else 1)
+                self.assertEqual(result.native_result["behavior_review_bound"], enhanced)
+                self.assertFalse((self.root / "scratch").exists())
+                if enhanced:
+                    events = result.native_result["behavior_reviews"]
+                    self.assertIn("repair_isolated", [e["status"] for e in events])
+                    self.assertEqual(events[-1]["status"], "repair_published")
+                else:
+                    self.assertFalse(any(result.native_result["loop_policy"].values()))
+
     def test_diagnostic_limit_is_local_to_the_sandbox(self):
         from namespace_support import require_namespace, require_native_text
 
@@ -68,12 +143,13 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events, [])
 
     @contextmanager
-    def isolated(self):
+    def isolated(self, review=None):
         from namespace_support import require_namespace, require_native_text
 
         require_native_text()
         require_namespace()
-        review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
+        if review is None:
+            review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
         request = review.request
         request.state_dir = self.root.parent / "state"
         request.budget = SimpleNamespace(max_model_calls=20)
@@ -116,6 +192,23 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events[-1]["status"], "repair_published")
         self.assertIn("len(values)", self.source.read_text())
         self.assertFalse((self.root / "note").exists())
+
+    def test_near_miss_cannot_be_published(self):
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env):
+            env.execute({"command": "echo 'def size(values): return 1.0000001' > totals.py"})
+        self.assertEqual(review.events[-1]["status"], "repair_discarded")
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_edited_body_below_a_same_file_wrapper_can_be_repaired(self):
+        prefix = "def size(values): return count(values)\n"
+        self.api.write_text(prefix + "def count(values): return 0\n")
+        review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
+        self.api.write_text(prefix + "def count(values): return -1\n")
+        with self.isolated(review) as (review, env):
+            env.execute({"command": "sed -i 's/return -1/return len(values)/' layout.py"})
+        self.assertEqual(review.events[-1]["status"], "repair_published")
+        self.assertEqual(self.api.read_text(), prefix + "def count(values): return len(values)\n")
 
     def test_modified_facade_cannot_approve_a_broken_implementation(self):
         before = self.source.read_bytes()

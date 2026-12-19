@@ -12,6 +12,7 @@ from typing import Callable
 from infinicoder.analysis.source_analogies import MAX_ALTERNATIVES, alternatives, recovery_options
 from infinicoder.execution.workspace_tools import ProcessCancelled, Workspace
 from infinicoder.runtime.agent_execution import UnsupportedCore, validate_observation_path
+from infinicoder.verification.verification import public_report_status
 
 
 class _StaleWorkspace(Exception):
@@ -36,7 +37,7 @@ def validate_repair_inputs(workspace, paths):
 
 def _cases(code, report):
     """Pin both test identity and oracle across the complete search."""
-    if not isinstance(report, dict) or type(code) is not int:
+    if public_report_status(code, report) == "unknown" or report.get("skipped"):
         raise ValueError("invalid public result")
     cases = {}
     failures = set()
@@ -66,13 +67,6 @@ def _cases(code, report):
                 raise ValueError("case outcome contradicts its observation")
             if count == "failed":
                 failures.add(name)
-    if (
-        not cases
-        or code != int(bool(failures))
-        or report.get("status") != ("failed" if failures else "passed")
-        or any(report.get(key) for key in ("error", "errors", "skipped", "timed_out", "truncated"))
-    ):
-        raise ValueError("inconsistent public outcome")
     return cases, failures
 
 

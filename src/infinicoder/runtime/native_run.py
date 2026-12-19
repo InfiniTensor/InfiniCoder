@@ -12,6 +12,7 @@ import threading
 import time
 
 from infinicoder.execution.workspace_tools import ProcessCancelled
+from infinicoder.memory.native_memory import MemoryCapacityError
 from infinicoder.models.model_client import ProviderError
 from infinicoder.runtime.agent_execution import (
     CoreOutcome,
@@ -28,6 +29,16 @@ from infinicoder.runtime.agent_execution import (
 
 class CoreDeadline(KeyboardInterrupt):
     """Non-retryable by the Native core, including its network retry backoff."""
+
+
+def _supports_behavior_review(adapter):
+    # Other adapters may own tools bound to the original workspace.
+    if adapter is None:
+        return True
+    from infinicoder.runtime.native_plain import NativePlainObserver
+    from infinicoder.runtime.extensions.native_capability_pipeline import NativeRouteObserver
+
+    return type(adapter) in (NativePlainObserver, NativeRouteObserver) and adapter.use_plain_window
 
 
 def _initial_messages(agent, task):
@@ -337,7 +348,7 @@ class NativeRunCore:
                             review_behavior = (
                                 request.loop_policy.verify_behavior
                                 and edit_review is not None
-                                and request.context_adapter is None
+                                and _supports_behavior_review(request.context_adapter)
                                 and request.planning_adapter is None
                                 and scope_adapter is None
                                 and public_operation is None
@@ -444,7 +455,9 @@ class NativeRunCore:
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="Interrupted", submission="")
         except Exception as exc:
-            if coding and isinstance(exc, ProviderError):
+            if coding and isinstance(exc, MemoryCapacityError):
+                recovery = "context_overflow"
+            elif coding and isinstance(exc, ProviderError):
                 if exc.category == "context_overflow":
                     recovery = "context_overflow"
                 elif exc.status in (408, 504) or exc.category == "request_timeout":
@@ -474,6 +487,7 @@ class NativeRunCore:
                 result = dict(
                     result,
                     loop_policy=asdict(request.loop_policy),
+                    behavior_review_bound=agent.behavior is not None,
                     plain_window_bound=window is not None,
                     stall_monitor_bound=isinstance(agent.progress, NativeProgress),
                     delivery_path=publication.path if publication else None,
