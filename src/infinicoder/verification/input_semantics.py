@@ -40,10 +40,11 @@ def _stream_probes(task, parameters):
     return probes
 
 
-def add_invariants(task, parameters, cases, origins):
+def add_invariants(task, parameters, cases, origins, *, allow_stream=True):
     """Augment only explicitly constrained inputs. Respect the shared case limit."""
     for case in cases:
-        if "iterator" not in case and any(isinstance(a, (list, dict)) for a in case["args"]):
+        inputs = [*case["args"], *case.get("kwargs", {}).values()]
+        if "iterator" not in case and any(isinstance(a, (list, dict)) for a in inputs):
             if re.search(
                 r"(?:^|[.;]\s+)(?:do not mutate (?:arguments|inputs)|no (?:input )?mutation)"
                 r"(?=[.;]|$)",
@@ -55,6 +56,8 @@ def add_invariants(task, parameters, cases, origins):
                 case["expect"], list
             ):
                 case["aliases_input"] = False
+    if not allow_stream:
+        return
     for probe in _stream_probes(task, parameters):
         if len(cases) >= 4:
             break

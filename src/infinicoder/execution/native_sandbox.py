@@ -127,9 +127,10 @@ class NativeSandboxExecution:
             history_archive = None
             candidate_branch = None
             behavior_plan_evidence = None
+            repair_checkpoint = None
 
             @contextmanager
-            def bind_repair(inner, draft):
+            def bind_repair(inner, draft, checkpoint):
                 """Keep the original command budget and log while editing a private copy."""
                 nonlocal workspace
                 state = Path(request.state_dir).resolve()
@@ -153,9 +154,11 @@ class NativeSandboxExecution:
                 ):
                     raise UnsupportedCore("expected an isolated task-owned repair checkout")
                 original, workspace = workspace, draft
+                inner.repair_checkpoint = checkpoint
                 try:
                     yield
                 finally:
+                    inner.repair_checkpoint = None
                     workspace = original
 
             def implementation_workspace_binding(inner):
@@ -438,11 +441,16 @@ class NativeSandboxExecution:
                         returncode=process.exit_code,
                         exception_info="command deadline exceeded" if process.timed_out else "",
                     )
-                    inner._check_finished(result)
+                    if process.output_limit_exceeded:
+                        result.update(output_limit_exceeded=True, exception_info="output limit exceeded")
+                        record["output_limit_exceeded"] = True
+                    if inner.repair_checkpoint is not None:
+                        inner.repair_checkpoint.observe(result)
                     record.update(
                         returncode=result.get("returncode"),
                         exception_info=result.get("exception_info"),
                     )
+                    inner._check_finished(result)
                     return result
                 except BaseException as exc:
                     record["exception"] = type(exc).__name__

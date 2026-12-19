@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import os
 import time
 
-from infinicoder.execution.native_delivery import source_bytes
+from infinicoder.execution.native_delivery import EditCheckpoint, source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
 from infinicoder.verification.behavior_examples import check_endpoint
 from infinicoder.verification.verification import SNAPSHOT_IGNORE, Snapshot
@@ -71,7 +71,7 @@ class RepairTrial(ExitStack):
         draft = _checkout(self.original.root, self.folder / "source", deadline)
         revision = self.original.revision(deadline=deadline)
         if (
-            (not target.scope and revision != evidence)
+            (review.cases and revision != evidence)
             or Workspace(draft).revision(deadline=deadline) != revision
             or sha256(source_bytes(draft, target.path)) != digest
             or target.changed_forwarders(draft)
@@ -88,7 +88,8 @@ class RepairTrial(ExitStack):
                 max_physical_calls=limit,
             )
         )
-        self.enter_context(self.agent.env.bind_repair(draft))
+        self.checkpoint = EditCheckpoint(draft, target.path, digest)
+        self.enter_context(self.agent.env.bind_repair(draft, self.checkpoint))
         for obj, attr in (
             (review, "root"),
             (self.agent.edit_review, "workspace"),
@@ -122,6 +123,8 @@ class RepairTrial(ExitStack):
         data = source_bytes(self.draft, target.path)
         if sha256(data) == self.digest:
             return dict(status="repair_discarded", reason="unchanged")
+        if not self.checkpoint.matches(data):
+            return dict(status="repair_discarded", reason="incomplete_edit")
         if self.original.revision(deadline=deadline) != self.revision:
             return dict(status="repair_discarded", reason="source_changed")
         # Never validate against edited tests, altered imports or draft-only helpers.
@@ -137,7 +140,7 @@ class RepairTrial(ExitStack):
             body, rest = _function_scope(data, target.chain[-1][1])
             if body == target.scope[0] or rest != target.scope[1]:
                 return dict(status="repair_discarded", reason="scope")
-        else:
+        if review.cases:
             if target.changed_forwarders(clean):
                 return dict(status="repair_discarded", reason="forwarder_changed")
             for _ in range(2):
@@ -146,9 +149,12 @@ class RepairTrial(ExitStack):
                 )
                 if result["status"] != "matched":
                     return dict(status="repair_discarded", reason=result["status"])
+            if target.signature_changed(clean):
+                return dict(status="repair_discarded", reason="signature")
         if self.original.revision(deadline=deadline) != self.revision:
             return dict(status="repair_discarded", reason="source_changed")
         edit = self.original.replace_source(target.path, self.digest, data, deadline=deadline)
-        return dict(
-            status="repair_published", check="scope" if target.scope else "examples", **edit
-        )
+        check = "scope" if target.scope else "examples"
+        if target.scope and review.cases:
+            check = "scope_and_examples"
+        return dict(status="repair_published", check=check, **edit)

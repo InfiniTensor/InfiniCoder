@@ -8,29 +8,19 @@ from infinicoder.execution.workspace_tools import run_process
 
 # Static runner. All proposed values travel as JSON data in a separate argv slot.
 _RUN = """
-import copy, importlib, json, sys
-
-class SinglePass:
-    def __init__(self, values):
-        self.source = iter(values)
-        self.reads = 0
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        self.reads += 1
-        return next(self.source)
+import copy, importlib, json, operator, sys
 
 fn = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
 for case in json.loads(sys.argv[3]):
     args = case['args']
-    before = copy.deepcopy(args)
+    kwargs = case.get('kwargs', {})
+    before = copy.deepcopy((args, kwargs))
     if 'iterator' in case:
         i = case['iterator']
-        args[i] = SinglePass(args[i])
+        args[i] = iter(args[i])
+        initial = operator.length_hint(args[i])
     try:
-        value = fn(*args)
+        value = fn(*args, **kwargs)
     except MemoryError:
         raise
     except Exception as exc:
@@ -45,11 +35,11 @@ for case in json.loads(sys.argv[3]):
             elif metric == 'length':
                 row[metric] = len(value) if hasattr(value, '__len__') else sum(1 for _ in value)
             elif metric == 'reads':
-                row[metric] = args[case['iterator']].reads
+                row[metric] = initial - operator.length_hint(args[case['iterator']])
             elif metric == 'mutated':
-                row[metric] = before != args
+                row[metric] = before != (args, kwargs)
             elif metric == 'aliases_input':
-                row[metric] = any(value is a for a in args)
+                row[metric] = any(value is a for a in (*args, *kwargs.values()))
         # Compare before JSON can coerce tuples to lists or change mapping keys.
         matched = all(bool(row[key] == wanted) for key, wanted in expected.items())
     actual = {} if matched else row
@@ -68,10 +58,15 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
     module, name = endpoint.rsplit(".", 1)
     inputs = []
     for case in cases:
-        data = {k: case[k] for k in ("args", "iterator") if k in case}
+        data = {k: case[k] for k in ("args", "kwargs", "iterator") if k in case}
         data["metrics"] = {k: v for k, v in case.items() if k not in data}
         inputs.append(data)
-    command = ["python", "-B", "-c", _RUN, module, name, json.dumps(inputs)]
+    # -B prevents writes but still reads workspace bytecode. Redirect lookups
+    # to the command's empty private tmpfs, including imports through facades.
+    command = [
+        "python", "-B", "-X", "pycache_prefix=/tmp/probe-cache",
+        "-c", _RUN, module, name, json.dumps(inputs),
+    ]
     argv = execution.builder(root, command)
     mounts = [i for i, arg in enumerate(argv) if arg == "--bind"]
     if len(mounts) != 1 or argv[mounts[0] + 1 : mounts[0] + 3] != [str(root), "/workspace"]:

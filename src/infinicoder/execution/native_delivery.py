@@ -26,6 +26,39 @@ def source_bytes(root, path):
     return data
 
 
+class EditCheckpoint:
+    """Bind publication to the action that last changed the target bytes."""
+
+    def __init__(self, root, path, original):
+        self.root = root
+        self.path = path
+        self.original = self.seen = self.completed = original
+
+    def observe(self, output):
+        try:
+            data = source_bytes(self.root, self.path)
+        except (OSError, ValueError, UnsupportedCore):
+            self.completed = None
+            return None
+        digest = sha256(data)
+        # A read can neither invalidate a good edit nor certify a partial write.
+        if digest != self.seen:
+            self.seen = digest
+            code = output.get("returncode")
+            interrupted = (
+                output.get("exception_info")
+                or output.get("timed_out")
+                or output.get("output_limit_exceeded")
+                or type(code) is not int
+                or code < 0
+            )
+            self.completed = None if interrupted else digest
+        return data if self.completed and digest != self.original else None
+
+    def matches(self, data):
+        return self.completed == sha256(data)
+
+
 class FileDelivery:
     """The verifier sees a clean checkout with only the tested source replaced."""
 
@@ -34,9 +67,6 @@ class FileDelivery:
         # Keep checkout, acceptance and publication inside the original wall budget.
         self.reserve = min(180.0, request.budget.wall_seconds * 0.2)
         self.coding_deadline = deadline - self.reserve
-        self.checkpoint = None
-        self.incomplete = False
-        self._partial = None
         self.recovery = None
         self._pre_recovery = None
         self.request = request
@@ -49,6 +79,7 @@ class FileDelivery:
         if source_bytes(work, self.path) != self.before:
             raise ValueError("source changed during checkout")
         self.draft = replace(request, workspace=work, delivery_path=None, draft_factory=None)
+        self.edits = EditCheckpoint(work, self.path, sha256(self.before))
         if request.draft_factory is not None:
             # Memory, public probes and the sandbox must all bind the same checkout.
             draft = request.draft_factory(work)
@@ -69,36 +100,21 @@ class FileDelivery:
                     raise UnsupportedCore("checker changed during checkout")
             self.draft = replace(draft, loop_policy=request.loop_policy)
 
+    @property
+    def checkpoint(self):
+        if self.edits.completed != self.edits.original:
+            return self.edits.completed
+        return None
+
     def observe(self, action, output):
-        """Never let a later read turn a timed-out write into a completed edit."""
-        self.checkpoint = None
-        ordinary = self.recovery is not None and self.recovery.failure is None
-        if ordinary:
-            self._pre_recovery = None
-        code = output.get("returncode")
-        try:
-            data = source_bytes(self.draft.workspace, self.path)
-        except (OSError, ValueError, UnsupportedCore):
-            self.incomplete = True
-            return  # A tool may temporarily remove or replace the target.
-        digest = sha256(data)
-        if (
-            output.get("exception_info")
-            or output.get("timed_out")
-            or type(code) is not int
-            or code < 0
-        ):
-            self.incomplete = True
-            self._partial = digest
-            return
-        if digest == self._partial:
-            return
-        self.incomplete = False
-        self._partial = None
-        if data != self.before:
-            self.checkpoint = digest
-            if ordinary:
-                self._pre_recovery = data
+        data = self.edits.observe(output)
+        if self.recovery is not None and self.recovery.failure is None:
+            self._pre_recovery = data
+
+    def accept_repair(self, change):
+        """Advance only via a controller-owned edit of the completed revision."""
+        if change["before"] == self.edits.completed and Path(change["path"]) == Path(self.path):
+            self.edits.completed = self.edits.seen = change["after"]
 
     def _select(self, data):
         """Compare two fixed overlays on the original tree before spending the final."""
@@ -164,7 +180,7 @@ class FileDelivery:
 
         self._check_origin()
         data = source_bytes(self.draft.workspace, self.path)
-        if self.incomplete or (recovery and sha256(data) != self.checkpoint):
+        if not self.edits.matches(data) or (recovery and self.checkpoint is None):
             raise ValueError("no current completed edit for interrupted delivery")
         data, comparison = self._select(data)
         clean = Snapshot(self.request.workspace, self.directory / "delivery")

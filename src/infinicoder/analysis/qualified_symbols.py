@@ -6,6 +6,7 @@ multiple source roots remain ambiguous. Every hop carries a source location.
 
 import ast
 import hashlib
+from inspect import Parameter, Signature
 import re
 
 
@@ -230,6 +231,35 @@ def _stable_function(tree, qualname):
     if check.rebound:
         return None
     return function
+
+
+def public_signature(chain, read):
+    """Skip re-exports, then freeze the first callable without evaluating defaults."""
+    for path, name, _ in chain:
+        node = _stable_function(ast.parse(read(path)), name)
+        if node is None:
+            continue
+        args = node.args
+        if node.decorator_list or args.vararg:
+            return None
+        positional = args.posonlyargs + args.args
+        names = [a.arg for a in positional + args.kwonlyargs]
+        if len(names) > 12 or sum(map(len, names)) > 300:
+            return None
+        defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
+        kinds = (
+            [Parameter.POSITIONAL_ONLY] * len(args.posonlyargs)
+            + [Parameter.POSITIONAL_OR_KEYWORD] * len(args.args)
+            + [Parameter.KEYWORD_ONLY] * len(args.kwonlyargs)
+        )
+        parameters = [
+            Parameter(key, kind, default=Parameter.empty if value is None else ast.dump(value))
+            for key, kind, value in zip(names, kinds, defaults + args.kw_defaults)
+        ]
+        if args.kwarg:
+            parameters.append(Parameter(args.kwarg.arg, Parameter.VAR_KEYWORD))
+        return Signature(parameters)
+    return None
 
 
 def _forward_target(source, path, qualname):

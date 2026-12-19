@@ -48,6 +48,7 @@ class DeliveryTests(unittest.TestCase):
             return FinalAcceptance(True, "external")
 
         self.check.verify.side_effect = verify
+        self.delivery.observe({}, dict(returncode=0))
         result, receipt = self.delivery.verify()
         self.assertTrue(result.passed and receipt["published"])
         self.check.verify.assert_called_once()
@@ -70,6 +71,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_rejected_candidate_is_private(self):
         self.check.verify.return_value = FinalAcceptance(False, "external")
+        self.delivery.observe({}, dict(returncode=0))
         result, receipt = self.delivery.verify()
         self.assertFalse(result.passed)
         self.assertFalse(receipt["published"])
@@ -93,6 +95,7 @@ class DeliveryTests(unittest.TestCase):
             return FinalAcceptance(True, "late")
 
         self.check.verify.side_effect = late
+        self.delivery.observe({}, dict(returncode=0))
         with self.assertRaises(TimeoutError):
             self.delivery.verify()
         self.assertEqual(self.source.read_bytes(), b"old")
@@ -113,6 +116,28 @@ class DeliveryTests(unittest.TestCase):
             self.delivery.verify()
         self.check.verify.assert_not_called()
         self.assertEqual(self.source.read_bytes(), b"old")
+
+    def test_interrupted_read_preserves_the_last_completed_edit(self):
+        self.check.verify.return_value = FinalAcceptance(True, "external")
+        self.delivery.observe({}, dict(returncode=0))
+        self.delivery.observe({}, dict(returncode=124, timed_out=True))
+        _, receipt = self.delivery.verify(recovery="coding_deadline")
+        self.assertTrue(receipt["published"])
+        self.assertEqual(self.source.read_bytes(), b"new")
+
+    def test_resource_kill_cannot_be_cleared_by_submission(self):
+        self.delivery.observe({}, dict(returncode=125, output_limit_exceeded=True))
+        self.delivery.observe({}, dict(returncode=0))
+        with self.assertRaisesRegex(ValueError, "completed edit"):
+            self.delivery.verify()
+        self.check.verify.assert_not_called()
+
+    def test_unobserved_changes_cannot_be_delivered_on_normal_exit(self):
+        self.delivery.observe({}, dict(returncode=0))
+        (self.delivery.draft.workspace / "api.py").write_bytes(b"unobserved")
+        with self.assertRaisesRegex(ValueError, "completed edit"):
+            self.delivery.verify()
+        self.check.verify.assert_not_called()
 
     def test_recovery_compares_the_same_public_check_before_one_final(self):
         from namespace_support import require_namespace
@@ -302,6 +327,7 @@ class DeliveryTests(unittest.TestCase):
             return FinalAcceptance(True, "external")
 
         self.check.verify.side_effect = concurrent
+        self.delivery.observe({}, dict(returncode=0))
         with self.assertRaisesRegex(ValueError, "workspace changed"):
             self.delivery.verify()
         self.assertEqual(self.source.read_bytes(), b"old")

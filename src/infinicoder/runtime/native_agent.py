@@ -16,6 +16,7 @@ from infinicoder.runtime.native_protocol import (
     FormatError,
     InterruptAgentFlow,
     LimitsExceeded,
+    Submitted,
     TimeExceeded,
     UserInterruption,
 )
@@ -231,7 +232,13 @@ class NativeAgent:
                     )
                 return feedback
         for action in actions:
-            output = self.env.execute(action)
+            try:
+                output = self.env.execute(action)
+            except Submitted:
+                # A successful command can edit and submit in the same action.
+                if self.progress is not None:
+                    self.progress.observe(action, dict(returncode=0, output=""))
+                raise
             outputs.append(output)
             if self.progress is not None:
                 event = self.progress.observe(action, output)

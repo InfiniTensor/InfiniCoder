@@ -36,6 +36,79 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIsNone(self.review("Keep interfaces of layout.size and totals.size."))
         self.assertIsNone(self.review("Preserve public interfaces."))
 
+    def test_explicit_file_must_allow_the_resolved_implementation(self):
+        task = "Fix layout.size. Preserve interfaces. Only edit {}.\nassert layout.size([1]) == 1"
+        review = self.review(task.format("totals.py"))
+        self.assertEqual(review.target.path, "totals.py")
+        self.assertEqual(len(review.cases), 1)
+        self.assertIsNone(self.review(task.format("layout.py")))
+        explicit = self.review("Only edit totals.py.\nassert layout.size([1]) == 1")
+        self.assertEqual(explicit.cases, review.cases)
+
+    def test_function_scope_does_not_replace_public_examples(self):
+        review = self.review("Allowed scope: size in totals.py.\nassert layout.size([1]) == 1")
+        before = self.source.read_bytes()
+        with self.isolated(review) as (review, env):
+            env.execute({"command": "echo 'def size(values): return -1' > totals.py"})
+        self.assertEqual(review.events[-1]["reason"], "mismatch")
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_wrapper_defaults_and_keyword_names_define_the_public_contract(self):
+        self.api.write_text("from totals import size as inner\ndef size(items=1): return inner(items)\n")
+        review = self.review(
+            "Fix layout.size. Preserve interfaces.\n"
+            "assert layout.size() == 1\nassert layout.size(items=2) == 2\n"
+            "assert layout.size(values=3) == 3"
+        )
+        self.assertEqual(review.target.implementation, "totals.size")
+        self.assertEqual(review.cases, [
+            dict(args=[], expect=1), dict(args=[], kwargs={"items": 2}, expect=2),
+        ])
+        self.source.write_text("def size(n): return n\n")
+        self.assertFalse(review.target.signature_changed(self.root))
+
+    def test_positional_examples_cannot_authorize_renaming_a_public_parameter(self):
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env):
+            env.execute({"command": "echo 'def size(items): return len(items)' > totals.py"})
+            self.assertIn("signature", review.observe(4, submitting=True))
+        self.assertEqual(review.events[-1]["reason"], "signature")
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_mapping_order_distinguishes_public_inputs(self):
+        review = self.review(
+            "Fix layout.size. Preserve interfaces.\n"
+            "assert layout.size({'a': 1, 'b': 2}) == 'a'\n"
+            "assert layout.size({'b': 2, 'a': 1}) == 'b'"
+        )
+        self.assertEqual([list(c["args"][0]) for c in review.cases], [["a", "b"], ["b", "a"]])
+
+    def test_probe_imports_current_source_despite_cached_bytecode(self):
+        import py_compile
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text("def size(values): return 1\n")
+        py_compile.compile(
+            str(self.source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH
+        )
+        self.source.write_text("def size(values): return 0\n")
+        review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
+        self.assertIn("failed twice", review.observe(2, submitting=True))
+
+    def test_probe_uses_native_iterator_and_keyword_binding(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text(
+            "import operator\ndef size(values, *, scale): return operator.length_hint(values) * scale\n"
+        )
+        review = self.review(
+            "Fix layout.size. Preserve interfaces.\nassert layout.size(iter([1,2]), scale=3) == 6"
+        )
+        self.assertIsNone(review.observe(2, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "matched")
+
     def test_shared_forwarder_pins_everything_except_the_implementation_body(self):
         prefix = "def size(values): return count(values)\n"
         self.api.write_text(prefix + "def count(values): return 0\n")
@@ -192,6 +265,36 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events[-1]["status"], "repair_published")
         self.assertIn("len(values)", self.source.read_text())
         self.assertFalse((self.root / "note").exists())
+
+    def test_timeout_then_submission_cannot_publish_a_partial_repair(self):
+        from infinicoder.runtime.native_protocol import Submitted
+
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env):
+            result = env.execute(
+                {"command": "echo 'def size(values): return len(values)' > totals.py; sleep 5"},
+                timeout=0.5,
+            )
+            self.assertEqual(result["returncode"], 124)
+            self.assertIn("len(values)", (review.root / "totals.py").read_text())
+            with self.assertRaises(Submitted):
+                env.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
+        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_spool_limit_aborts_an_otherwise_passing_repair(self):
+        from functools import partial
+        from infinicoder.execution.workspace_tools import run_process
+
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env), patch(
+            "infinicoder.execution.native_sandbox.run_process", partial(run_process, spool_cap=4096)
+        ):
+            result = env.execute({"command": "echo 'def size(values): return 1' > totals.py; yes"})
+            self.assertEqual(result["returncode"], 125)
+            self.assertTrue(result["output_limit_exceeded"])
+        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+        self.assertEqual(self.source.read_bytes(), before)
 
     def test_near_miss_cannot_be_published(self):
         before = self.source.read_bytes()

@@ -23,7 +23,7 @@ def _literal(node):
     raise ValueError("not a JSON literal")
 
 
-def _example(node, entry, parameters):
+def _example(node, entry, parameters, signature=None):
     if not isinstance(node, ast.Assert):
         return None
     expr = node.test
@@ -34,14 +34,21 @@ def _example(node, entry, parameters):
     ):
         return None
     call = expr.left
-    if not isinstance(call, ast.Call) or call.keywords or ast.unparse(call.func) != entry:
+    if not isinstance(call, ast.Call) or ast.unparse(call.func) != entry:
         return None
     names, minimum = parameters
-    if not minimum <= len(call.args) <= len(names):
-        return None
     try:
         args = []
         case = dict(args=args, expect=_literal(expr.comparators[0]))
+        if signature is not None:
+            kwargs = {kw.arg: _literal(kw.value) for kw in call.keywords}
+            if None in kwargs or len(kwargs) != len(call.keywords):
+                return None
+            signature.bind(*call.args, **kwargs)
+            if kwargs:
+                case["kwargs"] = kwargs
+        elif call.keywords or not minimum <= len(call.args) <= len(names):
+            return None
         for i, arg in enumerate(call.args):
             if (
                 isinstance(arg, ast.Call)
@@ -96,16 +103,17 @@ def _public_tests(source, entry):
                 yield node, imports[0]
 
 
-def public_examples(task, entry, parameters, read):
+def public_examples(task, entry, parameters, read, *, signature=None):
     """Use explicit task assertions and tests designated by a public tests line."""
     seen = {}
     origins = {}
 
     def add(node, name, source, line):
-        case = _example(node, name, parameters)
+        case = _example(node, name, parameters, signature)
         if case is None:
             return
-        key = json.dumps([case["args"], case.get("iterator")], sort_keys=True)
+        # Input iteration order is observable, even for nested dictionaries.
+        key = json.dumps([case["args"], case.get("kwargs"), case.get("iterator")])
         if key in seen and json.dumps(seen[key]["expect"], sort_keys=True) != json.dumps(
             case["expect"], sort_keys=True
         ):

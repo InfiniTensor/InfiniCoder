@@ -105,8 +105,9 @@ def public_report_status(code, report):
     """Validate a structured public probe before selecting or repairing a candidate."""
     if type(code) is not int or not isinstance(report, dict):
         return "unknown"
-    if any(report.get(key) for key in (
-        "collection_error", "zero_tests", "timed_out", "timeout", "truncated", "errors",
+    # Some runners echo the numeric timeout setting even for completed runs.
+    if report.get("timeout") is True or any(report.get(key) for key in (
+        "collection_error", "zero_tests", "timed_out", "truncated", "errors",
     )):
         return "unknown"
     passed, failed, errors, skipped = (

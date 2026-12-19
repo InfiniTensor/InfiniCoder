@@ -38,6 +38,7 @@ class ProcessResult:
     truncated: bool
     duration: float
     spool_bytes: int = 0
+    output_limit_exceeded: bool = False
 
 
 class ProcessCancelled(RuntimeError):
@@ -203,6 +204,7 @@ def run_process(
         size > max_output or disk_hit,
         time.monotonic() - start,
         observed[0],
+        output_limit_exceeded=disk_hit,
     )
 
 

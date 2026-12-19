@@ -445,6 +445,8 @@ class NativeRunCore:
                             search = dict(status="unsupported", attempts=[])
                         else:
                             search = repair.run(request, deadline, original=original_source)
+                            if publication is not None and search["status"] == "delivered":
+                                publication.accept_repair(search["change"])
         except CoreDeadline as exc:
             if coding:
                 recovery = "coding_deadline"

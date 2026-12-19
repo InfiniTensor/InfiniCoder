@@ -231,6 +231,16 @@ class SourceAnalogies(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 workspace.revision(deadline=1)
 
+    def test_timeout_setting_is_distinct_from_an_interrupted_run(self):
+        from infinicoder.verification.verification import parse_test_summary, public_report_status
+
+        code, result = report(True)
+        result["timeout"] = 30
+        self.assertEqual(public_report_status(code, result), "passed")
+        self.assertEqual(parse_test_summary(json.dumps(result))["error"], 0)
+        result["timeout"] = True
+        self.assertEqual(public_report_status(code, result), "unknown")
+
     def test_incomplete_public_results_are_never_repair_evidence(self):
         from infinicoder.search.analogy_repair import _cases
         from infinicoder.verification.verification import parse_test_summary, public_report_status

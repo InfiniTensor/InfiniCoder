@@ -6,8 +6,9 @@ import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from inspect import Parameter, Signature
 
-from infinicoder.analysis.qualified_symbols import forwarding_chain
+from infinicoder.analysis.qualified_symbols import forwarding_chain, public_signature
 from infinicoder.execution.native_cpu import CpuExecution
 from infinicoder.execution.native_delivery import source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
@@ -21,8 +22,23 @@ class BehaviorTarget:
     chain: tuple
     entry: str | None
     scope: tuple | None = None
-    parameters: tuple | None = None
+    signature: Signature | None = None
     shared_module: str | None = None
+
+    @property
+    def parameters(self):
+        if self.signature is None:
+            return None
+        args = [
+            p for p in self.signature.parameters.values()
+            if p.kind <= Parameter.POSITIONAL_OR_KEYWORD
+        ]
+        return tuple(p.name for p in args), sum(p.default is Parameter.empty for p in args)
+
+    def signature_changed(self, root):
+        return self.signature is not None and self.signature != public_signature(
+            self.chain, lambda path: source_bytes(root, path)
+        )
 
     @property
     def path(self):
@@ -67,22 +83,6 @@ def _function_scope(raw, name):
     return sha256(body.encode()), sha256(ast.dump(tree).encode())
 
 
-def _parameters(raw, symbol):
-    """Pin the original positional signature before any candidate can change it."""
-    node = next(
-        n
-        for n in ast.parse(raw).body
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == symbol
-    )
-    args = node.args
-    if isinstance(node, ast.AsyncFunctionDef) or args.vararg or None in args.kw_defaults:
-        return None
-    names = tuple(a.arg for a in args.posonlyargs + args.args)
-    if len(names) > 12 or sum(map(len, names)) > 300:
-        return None
-    return names, len(names) - len(args.defaults)
-
-
 def locate_target(review, task):
     cutoff = min(review.deadline, time.monotonic() + 0.25)
 
@@ -91,38 +91,49 @@ def locate_target(review, task):
             raise TimeoutError
         return source_bytes(review.workspace, path)
 
-    if review.directories or len(task) > 4000:
+    if len(task) > 4000:
         return None
     try:
+        scoped = None
         if len(review.sources) == 1:
             path = review.sources[0]
             match = re.search(r"(?i)allowed scope:\s*([\w.]+) in\s+" + re.escape(path), task)
             if match and path.endswith(".py"):
                 raw = read(path)
                 name = match[1]
-                return BehaviorTarget(
+                scoped = BehaviorTarget(
                     ((path, name, sha256(raw)),), None, _function_scope(raw, name)
                 )
-        elif not review.sources:
-            matches = []
-            for entry in review.entries:
-                chain = forwarding_chain(entry, read)
-                if chain:
-                    matches.append(BehaviorTarget(chain, entry))
-            if len(matches) == 1:
-                target = matches[0]
-                raw = read(target.path)
-                name = target.chain[-1][1]
-                shared = any(p == target.path for p, _, _ in target.chain[:-1])
-                return BehaviorTarget(
-                    target.chain,
-                    target.entry,
-                    parameters=_parameters(raw, name),
-                    shared_module=_function_scope(raw, name)[1] if shared else None,
-                )
+        entries = list(review.entries)
+        if review.sources or review.directories:
+            # A literal assertion can name the entry even without a separate
+            # instruction to preserve interfaces.
+            entries.extend(re.findall(r"(?m)^\s*assert\s+(\w+(?:\.\w+)+)\s*\(", task))
+        matches = []
+        for entry in list(dict.fromkeys(entries))[:12]:
+            chain = forwarding_chain(entry, read)
+            if not chain:
+                continue
+            if scoped and chain[-1] != scoped.chain[-1]:
+                continue
+            path = chain[-1][0]
+            if review.sources and path not in review.sources:
+                continue
+            if review.directories and not path.startswith(review.directories):
+                continue
+            matches.append((chain, entry))
+        if len(matches) == 1:
+            chain, entry = matches[0]
+            path, name, _ = chain[-1]
+            shared = any(p == path for p, _, _ in chain[:-1])
+            return BehaviorTarget(
+                chain, entry, scope=scoped.scope if scoped else None,
+                signature=public_signature(chain, read),
+                shared_module=_function_scope(read(path), name)[1] if shared else None,
+            )
+        return scoped
     except (ValueError, SyntaxError, OSError, RecursionError, StopIteration):
         return None
-    return None
 
 
 class BehaviorReview:
@@ -147,9 +158,16 @@ class BehaviorReview:
 
             try:
                 bound.cases, bound.origins, bound.hashes = public_examples(
-                    request.spec.task, target.entry, target.parameters, read
+                    request.spec.task, target.entry, target.parameters, read, signature=target.signature
                 )
-                add_invariants(request.spec.task, target.parameters, bound.cases, bound.origins)
+                required_keywords = any(
+                    p.kind == Parameter.KEYWORD_ONLY and p.default is Parameter.empty
+                    for p in target.signature.parameters.values()
+                )
+                add_invariants(
+                    request.spec.task, target.parameters, bound.cases, bound.origins,
+                    allow_stream=not required_keywords,
+                )
             except (OSError, ValueError, SyntaxError, RecursionError, OverflowError) as exc:
                 bound.events.append(dict(status="unsupported", error=type(exc).__name__))
             if bound.cases:
@@ -250,7 +268,7 @@ class BehaviorReview:
         digest = sha256(raw)
         changed = digest != target.chain[-1][2]
         wrappers = target.changed_forwarders(root)
-        if target.scope:
+        if target.scope and not self.cases:
             revision = digest
         else:
             if not self.cases and not self.protected.intersection(wrappers):
@@ -279,7 +297,9 @@ class BehaviorReview:
             target.scope and not changed and re.match(r"Implement\b", self.request.spec.task, re.I)
         ):
             reason = "The requested function body is unchanged."
-        elif not target.scope:
+        elif target.signature_changed(root):
+            reason = "Restore the public signature, including keyword names and defaults."
+        elif self.cases:
             reason = self._check(revision)
         self.events.append(
             dict(
