@@ -6,6 +6,7 @@ multiple source roots remain ambiguous. Every hop carries a source location.
 
 import ast
 import hashlib
+from inspect import Parameter, Signature
 import re
 
 
@@ -232,6 +233,35 @@ def _stable_function(tree, qualname):
     return function
 
 
+def public_signature(chain, read):
+    """Skip re-exports, then freeze the first callable without evaluating defaults."""
+    for path, name, _ in chain:
+        node = _stable_function(ast.parse(read(path)), name)
+        if node is None:
+            continue
+        args = node.args
+        if node.decorator_list or args.vararg:
+            return None
+        positional = args.posonlyargs + args.args
+        names = [a.arg for a in positional + args.kwonlyargs]
+        if len(names) > 12 or sum(map(len, names)) > 300:
+            return None
+        defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
+        kinds = (
+            [Parameter.POSITIONAL_ONLY] * len(args.posonlyargs)
+            + [Parameter.POSITIONAL_OR_KEYWORD] * len(args.args)
+            + [Parameter.KEYWORD_ONLY] * len(args.kwonlyargs)
+        )
+        parameters = [
+            Parameter(key, kind, default=Parameter.empty if value is None else ast.dump(value))
+            for key, kind, value in zip(names, kinds, defaults + args.kw_defaults)
+        ]
+        if args.kwarg:
+            parameters.append(Parameter(args.kwarg.arg, Parameter.VAR_KEYWORD))
+        return Signature(parameters)
+    return None
+
+
 def _forward_target(source, path, qualname):
     """Recognize an exact, unconditional top-level argument-forwarding call."""
     tree = ast.parse(source)
@@ -286,6 +316,43 @@ def _forward_target(source, path, qualname):
         kind="identity_argument_forwarder",
         binding=callee,
     )
+
+
+def forwarding_chain(name, read_source):
+    """Trace a simple dotted entry against current, caller-readable Python files.
+
+    This small on-demand view deliberately ignores alternate import roots and
+    dynamic imports. Return no advice on ambiguous bindings or incomplete reads.
+    """
+    chain = []
+    seen = set()
+    for _ in range(24):
+        if name in seen or len(name) > 256 or not re.fullmatch(r"\w+(?:\.\w+)+", name):
+            return ()
+        seen.add(name)
+        module, _, symbol = name.rpartition(".")
+        path = module.replace(".", "/") + ".py"
+        try:
+            raw = read_source(path)
+            if len(raw) > 65536:
+                return ()
+            source = raw.decode("utf-8-sig")
+            tree = ast.parse(source)
+            function = _stable_function(tree, symbol)
+            if function and function.decorator_list:
+                return ()
+            hop = (
+                _forward_target(source, path, symbol)
+                if function
+                else _bindings(source, path).get(symbol)
+            )
+        except (OSError, ValueError, SyntaxError, RecursionError, OverflowError):
+            return ()
+        chain.append((path, symbol, hashlib.sha256(raw).hexdigest()))
+        if hop is None:
+            return tuple(chain) if function else ()
+        name = hop["target"]
+    return ()
 
 
 def resolve(index, name, follow_forwarders=False):

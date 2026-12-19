@@ -31,7 +31,16 @@ def main(argv=None):
         "--baseline", action="store_true", help="Native: same tools with enhancements disabled"
     )
     parser.add_argument("--source-path", action="append", default=[])
+    parser.add_argument(
+        "--verify-analogies",
+        action="store_true",
+        help="Native: try one-file Python repairs with an isolated public JSON case checker",
+    )
     parser.add_argument("--implementation-path", action="append", default=[])
+    parser.add_argument(
+        "--delivery-path",
+        help="Native: publish only this existing source file after independent acceptance",
+    )
     parser.add_argument("--plan-path", action="append", default=[])
     parser.add_argument(
         "--check-script", type=Path, help="Independent final script, outside workspace"
@@ -63,7 +72,13 @@ def main(argv=None):
     try:
         spec = TaskSpec.from_dict(json.loads(args.spec.read_text(encoding="utf-8-sig")))
         policy = SolvePolicy(
-            args.backend, args.workflow, args.context, args.planning, not args.baseline
+            args.backend,
+            args.workflow,
+            args.context,
+            args.planning,
+            not args.baseline,
+            verify_analogies=args.verify_analogies,
+            delivery_path=args.delivery_path,
         )
         budget = CoreBudget(args.max_calls, args.seconds, args.request_timeout)
         readable = tuple(dict.fromkeys((*args.implementation_path, *args.source_path)))
@@ -72,6 +87,11 @@ def main(argv=None):
             args.workspace,
             policy=policy,
             source_paths=readable,
+            implementation_paths=args.implementation_path,
+            public_check_script=args.public_check_script,
+            check_script=args.check_script,
+            state_dir=args.state_dir,
+            python_environment=args.python_env,
             plan_paths=args.plan_path,
             budget=budget,
         )

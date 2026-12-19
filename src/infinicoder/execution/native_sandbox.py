@@ -50,6 +50,10 @@ class NativeSandboxExecution:
     command_limit = 1800
     candidate_branch_capability = "fresh_scratch_readonly_historical_A_v1"
 
+    def command_argv(self, argv):
+        """Apply launch limits after all namespace bindings have been checked."""
+        return argv
+
     def __init__(
         self,
         sandbox_argv,
@@ -112,7 +116,7 @@ class NativeSandboxExecution:
         self.validate(request)
         self.scratch.mkdir(mode=0o700)
         scratch = self.scratch.resolve()
-        workspace = Path(request.workspace).resolve()
+        original_workspace = workspace = Path(request.workspace).resolve()
         builder = self.sandbox_argv
         log = Path(request.state_dir) / "native-execution.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -123,6 +127,39 @@ class NativeSandboxExecution:
             history_archive = None
             candidate_branch = None
             behavior_plan_evidence = None
+            repair_checkpoint = None
+
+            @contextmanager
+            def bind_repair(inner, draft, checkpoint):
+                """Keep the original command budget and log while editing a private copy."""
+                nonlocal workspace
+                state = Path(request.state_dir).resolve()
+                if (
+                    self.task_environment != "command-private"
+                    or workspace != original_workspace
+                    or draft.parent.parent != state
+                    or not draft.parent.name.startswith("repair-")
+                    or draft.name != "source"
+                    or not draft.is_dir()
+                    or draft.resolve() != draft
+                    or any(
+                        x is not None
+                        for x in (
+                            inner.candidate_branch,
+                            inner.code_client,
+                            inner.history_archive,
+                            inner.behavior_plan_evidence,
+                        )
+                    )
+                ):
+                    raise UnsupportedCore("expected an isolated task-owned repair checkout")
+                original, workspace = workspace, draft
+                inner.repair_checkpoint = checkpoint
+                try:
+                    yield
+                finally:
+                    inner.repair_checkpoint = None
+                    workspace = original
 
             def implementation_workspace_binding(inner):
                 """Describe the same live source mount used by ordinary commands.
@@ -374,6 +411,10 @@ class NativeSandboxExecution:
                     remaining_at_start=remaining,
                     scratch=str(active_scratch),
                 )
+                if getattr(self, "command_address_space_bytes", None) is not None:
+                    record["command_address_space_bytes"] = self.command_address_space_bytes
+                if workspace != original_workspace:
+                    record["behavior_repair"] = True
                 if self.task_environment == "task-private":
                     record["task_environment"] = "task-private;temporary files persist;fresh shell"
                 if inner.candidate_branch is not None:
@@ -389,7 +430,7 @@ class NativeSandboxExecution:
                 try:
                     # Launch only the validated sandbox argv, without a host shell.
                     process = run_process(
-                        argv,
+                        self.command_argv(argv),
                         cwd=str(workspace),
                         timeout=limit,
                         env=inner.config.env,
@@ -400,11 +441,16 @@ class NativeSandboxExecution:
                         returncode=process.exit_code,
                         exception_info="command deadline exceeded" if process.timed_out else "",
                     )
-                    inner._check_finished(result)
+                    if process.output_limit_exceeded:
+                        result.update(output_limit_exceeded=True, exception_info="output limit exceeded")
+                        record["output_limit_exceeded"] = True
+                    if inner.repair_checkpoint is not None:
+                        inner.repair_checkpoint.observe(result)
                     record.update(
                         returncode=result.get("returncode"),
                         exception_info=result.get("exception_info"),
                     )
+                    inner._check_finished(result)
                     return result
                 except BaseException as exc:
                     record["exception"] = type(exc).__name__

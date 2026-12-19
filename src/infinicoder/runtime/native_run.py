@@ -7,9 +7,13 @@ import json
 from pathlib import Path
 import signal
 import sys
+import tempfile
 import threading
 import time
 
+from infinicoder.execution.workspace_tools import ProcessCancelled
+from infinicoder.memory.native_memory import MemoryCapacityError
+from infinicoder.models.model_client import ProviderError
 from infinicoder.runtime.agent_execution import (
     CoreOutcome,
     FinalAcceptance,
@@ -25,6 +29,16 @@ from infinicoder.runtime.agent_execution import (
 
 class CoreDeadline(KeyboardInterrupt):
     """Non-retryable by the Native core, including its network retry backoff."""
+
+
+def _supports_behavior_review(adapter):
+    # Other adapters may own tools bound to the original workspace.
+    if adapter is None:
+        return True
+    from infinicoder.runtime.native_plain import NativePlainObserver
+    from infinicoder.runtime.extensions.native_capability_pipeline import NativeRouteObserver
+
+    return type(adapter) in (NativePlainObserver, NativeRouteObserver) and adapter.use_plain_window
 
 
 def _initial_messages(agent, task):
@@ -119,6 +133,17 @@ class NativeRunCore:
         with marker.open("x", encoding="utf-8") as stream:
             json.dump(dict(status="started", backend=NATIVE_CORE), stream)
         deadline = time.monotonic() + request.budget.wall_seconds
+        if request.delivery_path is not None:
+            from infinicoder.execution.native_delivery import FileDelivery
+
+            with tempfile.TemporaryDirectory(dir=state.parent, prefix="ic-delivery-") as folder:
+                delivery = FileDelivery(request, folder, deadline)
+                return self._run(
+                    delivery.draft, state, marker, delivery.coding_deadline, scope_adapter, delivery
+                )
+        return self._run(request, state, marker, deadline, scope_adapter, None)
+
+    def _run(self, request, state, marker, deadline, scope_adapter, publication):
         from infinicoder.runtime.native_agent import NativeAgent
         from infinicoder.models.infinilm_client import InfiniLMTextModel, default_config
 
@@ -127,6 +152,10 @@ class NativeRunCore:
         final = None
         acceptance_error = error = None
         result = {}
+        search = None
+        coding_complete = False
+        recovery = None
+        coding = False
         agent = None
         ledger_ref = ""
         auxiliary = None
@@ -163,9 +192,37 @@ class NativeRunCore:
                     else nullcontext()
                 )
                 with delivery, request.execution_adapter.open(request, deadline) as environment:
+                    window = None
+                    counter = getattr(request.transport_adapter, "counter", None)
+                    if request.context_adapter is None and callable(counter):
+                        from infinicoder.memory.native_window import NativeWindow
+
+                        window = NativeWindow(
+                            counter,
+                            model._prepare_messages_for_api,
+                            request.model_profile.input_budget(),
+                            deadline,
+                            policy=request.loop_policy,
+                        )
+                    from infinicoder.runtime.native_progress import NativeProgress
+
+                    progress = publication
+                    plain = request.context_adapter is None or getattr(
+                        request.context_adapter, "use_plain_window", False
+                    )
+                    if plain and request.loop_policy.detect_stalls:
+                        progress = NativeProgress(request.workspace, publication)
+                    edit_review = None
+                    if plain and request.loop_policy.review_edits and publication is None:
+                        from infinicoder.runtime.native_edit_review import NativeEditReview
+
+                        edit_review = NativeEditReview(request.spec, request.workspace, deadline)
                     agent = NativeAgent(
                         model,
                         environment,
+                        edit_review=edit_review,
+                        window=window,
+                        progress=progress,
                         **(
                             config["agent"]
                             | dict(
@@ -203,6 +260,8 @@ class NativeRunCore:
                             raise UnsupportedCore(
                                 "public task context must yield a command or NativeTaskBinding"
                             )
+                        repair = request.analogy_repair
+                        original_source = repair.capture(request) if repair is not None else None
                         describe_scope = (
                             scope_adapter.public_contract if scope_adapter is not None else None
                         )
@@ -250,6 +309,14 @@ class NativeRunCore:
                         bind_task = getattr(request.context_adapter, "bind_public_task", None)
                         task_binding = bind_task(task) if callable(bind_task) else nullcontext()
                         with task_binding, memory, operation as bound_public_operation:
+                            # Observers create their window on entering the memory binding.
+                            active_window = window or getattr(
+                                request.context_adapter, "plain_window", None
+                            )
+                            if isinstance(progress, NativeProgress):
+                                progress.window = active_window
+                            if publication is not None:
+                                publication.recovery = getattr(active_window, "recovery", None)
                             bind_public = getattr(
                                 request.context_adapter, "bind_public_operation", None
                             )
@@ -278,6 +345,29 @@ class NativeRunCore:
                             bind_auxiliary = getattr(
                                 request.context_adapter, "bind_auxiliary_calls", None
                             )
+                            review_behavior = (
+                                request.loop_policy.verify_behavior
+                                and edit_review is not None
+                                and _supports_behavior_review(request.context_adapter)
+                                and request.planning_adapter is None
+                                and scope_adapter is None
+                                and public_operation is None
+                                and repair is None
+                                and mode == "caller_verbatim"
+                                and request.budget.max_model_calls >= 6
+                                and callable(
+                                    getattr(request.transport_adapter, "limit_request", None)
+                                )
+                                and callable(
+                                    getattr(
+                                        request.transport_adapter, "remaining_physical_calls", None
+                                    )
+                                )
+                            )
+                            if review_behavior:
+                                from infinicoder.runtime.native_behavior import BehaviorReview
+
+                                agent.behavior = BehaviorReview.bind(request, edit_review, deadline)
                             if callable(bind_auxiliary):
                                 auxiliary = AuxiliaryCallBudget(
                                     request,
@@ -340,15 +430,40 @@ class NativeRunCore:
                                         soft_aspirations_not_established=receipt.soft_aspirations_not_established,
                                     )
                                 else:
-                                    result = agent.run(task)
+                                    coding = True
+                                    if agent.behavior is None:
+                                        result = agent.run(task)
+                                    else:
+                                        with agent.behavior.protect(agent):
+                                            result = agent.run(task)
+                                    coding = False
+                                    coding_complete = True
+                    # A disconnected public client may still have a running check.
+                    # Leaving public_command joins those workers before any write.
+                    if coding_complete and repair is not None:
+                        if original_source is None:
+                            search = dict(status="unsupported", attempts=[])
+                        else:
+                            search = repair.run(request, deadline, original=original_source)
+                            if publication is not None and search["status"] == "delivered":
+                                publication.accept_repair(search["change"])
         except CoreDeadline as exc:
+            if coding:
+                recovery = "coding_deadline"
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="TaskDeadline", submission="")
-        except KeyboardInterrupt as exc:
+        except (KeyboardInterrupt, ProcessCancelled) as exc:
             interrupted = True
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status="Interrupted", submission="")
         except Exception as exc:
+            if coding and isinstance(exc, MemoryCapacityError):
+                recovery = "context_overflow"
+            elif coding and isinstance(exc, ProviderError):
+                if exc.category == "context_overflow":
+                    recovery = "context_overflow"
+                elif exc.status in (408, 504) or exc.category == "request_timeout":
+                    recovery = "request_timeout"
             error = f"{type(exc).__name__}: {exc}"
             result = dict(exit_status=type(exc).__name__, submission="")
         finally:
@@ -356,12 +471,43 @@ class NativeRunCore:
             # that has no ordinary exit message. Never run another model step.
             if agent is not None:
                 agent.save(trajectory)
+                if agent.edit_review is not None:
+                    result = dict(result, edit_reviews=agent.edit_review.events)
+                if agent.behavior is not None:
+                    result = dict(result, behavior_reviews=agent.behavior.events)
+                if isinstance(agent.progress, NativeProgress) and agent.progress.events:
+                    result = dict(result, progress_events=agent.progress.events)
+                window = agent.window or getattr(request.context_adapter, "plain_window", None)
+                if getattr(window, "recovery", None) is not None:
+                    result = dict(result, recovery=window.recovery.report())
+                if window is not None and window.compressions:
+                    result = dict(result, compacted_queries=window.compressions)
+                if window is not None and window.normalized_queries:
+                    result = dict(result, normalized_queries=window.normalized_queries)
+                if getattr(window, "format_retries", 0):
+                    result = dict(result, refocused_queries=window.format_retries)
+                result = dict(
+                    result,
+                    loop_policy=asdict(request.loop_policy),
+                    behavior_review_bound=agent.behavior is not None,
+                    plain_window_bound=window is not None,
+                    stall_monitor_bound=isinstance(agent.progress, NativeProgress),
+                    delivery_path=publication.path if publication else None,
+                )
+        if search is not None:
+            result = dict(result, analogy_repair=search)
         if not interrupted:
             try:
                 verify_scope = scope_adapter.verify_scope if scope_adapter is not None else None
                 if callable(verify_scope):
                     verify_scope(request)
-                final = request.acceptance_adapter.verify(request)
+                if publication is None:
+                    final = request.acceptance_adapter.verify(request)
+                elif (coding_complete and error is None) or recovery:
+                    final, receipt = publication.verify(recovery=recovery)
+                    result = dict(result, delivery=receipt)
+                else:
+                    raise ValueError("isolated run interrupted before delivery")
                 if not isinstance(final, FinalAcceptance):
                     raise TypeError("independent verifier must return FinalAcceptance")
                 if callable(verify_scope):
@@ -400,7 +546,9 @@ class NativeRunCore:
         outcome = CoreOutcome(
             backend=NATIVE_CORE,
             exit_reason=result.get("exit_status", "Unknown"),
-            candidate_ref=str(Path(request.workspace).resolve()),
+            candidate_ref=str(
+                Path(publication.request.workspace if publication else request.workspace).resolve()
+            ),
             native_trajectory_ref=str(trajectory),
             usage_ledger_ref=ledger_ref,
             native_result=result,

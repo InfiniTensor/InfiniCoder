@@ -158,7 +158,10 @@ class TaskWorkflows(unittest.TestCase):
 
     def test_scopes_and_context_owners_are_not_silently_changed(self):
         scoped = TaskSpec("Fix a framework", allowed_paths=["package/"])
-        report = inspect_task(scoped, ".", policy=SolvePolicy(backend="native", context="task"))
+        policy = SolvePolicy(backend="native", context="task")
+        with self.assertRaisesRegex(ValueError, "implementation_paths"):
+            inspect_task(scoped, ".", policy=policy)
+        report = inspect_task(scoped, ".", policy=policy, implementation_paths=("package/a.py",))
         self.assertEqual(report["native_profile"], "cpu-scoped")
         self.assertTrue(report["modules"]["task_memory"]["selected"])
         self.assertFalse(report["modules"]["source_memory"]["selected"])
@@ -175,6 +178,7 @@ class TaskWorkflows(unittest.TestCase):
         spec = TaskSpec("Implement a framework across modules")
         baseline = inspect_task(spec, ".", policy=SolvePolicy(backend="native", enhancements=False))
         self.assertEqual(baseline["native_profile"], "cpu-plain")
+        self.assertFalse(any(baseline["loop_policy"].values()))
         self.assertFalse(any(m["selected"] for m in baseline["modules"].values()))
         report = inspect_task(
             spec,

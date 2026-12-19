@@ -148,6 +148,7 @@ class NativeRouteObserver(NativePlainObserver):
     def __init__(self, *args, selection, **kwargs):
         super().__init__(*args, **kwargs)
         self.selection = selection
+        self.use_plain_window = True
 
     @contextmanager
     def bind(self, *args, **kwargs):
@@ -178,6 +179,7 @@ class NativeCapabilityPipeline(NativeArtifactArchitecture):
             *args, repository_task=selection["modules"]["planning"]["active"], **kwargs
         )
         self.selection = selection
+        self.use_plain_window = not selection["modules"]["memory"]["active"]
         self.public_facet = (
             PublicExecutionFacet(reproduction, diagnostics=selection["policy"]["diagnostics"])
             if reproduction

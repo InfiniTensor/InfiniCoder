@@ -1,5 +1,6 @@
 """Check host namespace support before running Linux sandbox integration tests."""
 
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -49,6 +50,16 @@ def namespace_command(binary, workspace, public, command):
         "",
         *command,
     ]
+
+
+def require_native_text():
+    """Core-only installs omit Native dependencies. The namespace job requires them."""
+    missing = [name for name in ("pydantic", "jinja2") if importlib.util.find_spec(name) is None]
+    if missing:
+        reason = "Native text dependencies missing: " + ", ".join(missing)
+        if os.environ.get("IC_REQUIRE_BWRAP") == "1":
+            raise RuntimeError(reason)
+        raise unittest.SkipTest(reason)
 
 
 def require_namespace():

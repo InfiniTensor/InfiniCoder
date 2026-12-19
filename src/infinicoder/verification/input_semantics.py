@@ -1,0 +1,65 @@
+"""Compile a narrow set of explicit input and output invariants into data probes."""
+
+import re
+
+
+def _stream_probes(task, parameters):
+    """Bind a declared one-shot integer stream and a nonnegative size argument.
+
+    Measure only lengths and reads. Never infer the expected elements or ordering.
+    """
+    names, minimum = parameters
+    if len(names) != 2 or minimum != 2:
+        return []
+    if not re.search(
+        r"\b(?:consumes|takes|accepts) (?:an? )?(?:one-shot|single-pass) "
+        r"(?:iterable|iterator) of integers\b",
+        task,
+        re.I,
+    ):
+        return []
+    size = re.escape(names[1])
+    if not re.search(rf"\b{size} (?:must be|is) (?:a )?non[- ]?negative int(?:eger)?\b", task):
+        return []
+    seq = re.escape(names[0])
+    length = rf"(?:n|len\(\s*{seq}\s*\))"
+    expression = rf"min\(\s*(?:{size}\s*,\s*{length}|{length}\s*,\s*{size})\s*\)"
+    count = re.search(
+        rf"\breturns? (?:the )?(?:(?:first|last|smallest|largest|top|bottom) )?"
+        rf"{expression} (?:items|values|elements|integers)\b",
+        task,
+        re.I,
+    )
+    if not count:
+        return []
+    probes = []
+    for values, limit in [([1, 3, 2], 2), ([2], 3)]:
+        probes.append(dict(args=[values, limit], iterator=0, length=min(limit, len(values))))
+    if re.search(rf"\b{size}\s*=\s*0 consumes nothing\b", task):
+        probes.append(dict(args=[[1], 0], iterator=0, length=0, reads=0))
+    return probes
+
+
+def add_invariants(task, parameters, cases, origins, *, allow_stream=True):
+    """Augment only explicitly constrained inputs. Respect the shared case limit."""
+    for case in cases:
+        inputs = [*case["args"], *case.get("kwargs", {}).values()]
+        if "iterator" not in case and any(isinstance(a, (list, dict)) for a in inputs):
+            if re.search(
+                r"(?:^|[.;]\s+)(?:do not mutate (?:arguments|inputs)|no (?:input )?mutation)"
+                r"(?=[.;]|$)",
+                task,
+                re.I,
+            ):
+                case["mutated"] = False
+            if re.search(r"\breturns? a new list\b", task, re.I) and isinstance(
+                case["expect"], list
+            ):
+                case["aliases_input"] = False
+    if not allow_stream:
+        return
+    for probe in _stream_probes(task, parameters):
+        if len(cases) >= 4:
+            break
+        cases.append(probe)
+        origins.append(dict(source="one-shot input contract", line=1))

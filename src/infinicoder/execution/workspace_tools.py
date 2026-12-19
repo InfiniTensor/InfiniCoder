@@ -38,6 +38,7 @@ class ProcessResult:
     truncated: bool
     duration: float
     spool_bytes: int = 0
+    output_limit_exceeded: bool = False
 
 
 class ProcessCancelled(RuntimeError):
@@ -45,15 +46,27 @@ class ProcessCancelled(RuntimeError):
 
 
 def run_process(
-    argv, cwd, timeout=120, max_output=12000, env=None, spool_cap=64 * 1024 * 1024, cancelled=None
+    argv,
+    cwd,
+    timeout=120,
+    max_output=12000,
+    env=None,
+    spool_cap=64 * 1024 * 1024,
+    cancelled=None,
+    *,
+    stderr_tail=None,
 ):
     """Drain a pipe into a bounded spool; kill owned process tree on limits.
 
+    Pass a bytearray to drain stderr separately and keep its last 4096 bytes.
+    The spool limit then applies to each stream independently.
     Resource control is not filesystem/network isolation. Use an external
     sandbox for candidate code that must not access the host.
     """
     import threading
 
+    if stderr_tail is not None and not isinstance(stderr_tail, bytearray):
+        raise TypeError("stderr_tail must be a bytearray")
     if cancelled is not None and not callable(cancelled):
         raise TypeError("cancelled must be a caller callback")
     if cancelled is not None and cancelled():
@@ -75,34 +88,35 @@ def run_process(
             env=clean_environment(env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.STDOUT if stderr_tail is None else subprocess.PIPE,
             **options,
         )
         cap_hit = threading.Event()
-        drained = threading.Event()
         observed = [0]
         errors = []
 
-        def reader():
+        def reader(pipe, tail):
             try:
                 stored = 0
                 while True:
-                    chunk = proc.stdout.read(min(65536, spool_cap - stored + 1))
+                    chunk = pipe.read(min(65536, spool_cap - stored + 1))
                     if not chunk:
                         break
                     if not isinstance(chunk, bytes):
                         raise ValueError("stdout reader returned non-byte data")
-                    observed[0] += len(chunk)
                     allowed = min(len(chunk), spool_cap - stored)
-                    output.write(chunk[:allowed])
+                    if tail is None:
+                        observed[0] += len(chunk)
+                        output.write(chunk[:allowed])
+                    else:
+                        tail.extend(chunk[:allowed])
+                        del tail[:-4096]
                     stored += allowed
                     if allowed < len(chunk):
                         cap_hit.set()
                         break
             except (OSError, ValueError) as error:
                 errors.append(type(error).__name__)
-            finally:
-                drained.set()
 
         def terminate():
             if os.name == "nt":
@@ -123,8 +137,12 @@ def run_process(
                 except ProcessLookupError:
                     pass
 
-        thread = threading.Thread(target=reader, daemon=True)
-        thread.start()
+        streams = [(proc.stdout, None)]
+        if proc.stderr is not None:
+            streams.append((proc.stderr, stderr_tail))
+        threads = [threading.Thread(target=reader, args=pair, daemon=True) for pair in streams]
+        for thread in threads:
+            thread.start()
         timed_out = False
         try:
             deadline = start + timeout
@@ -145,7 +163,9 @@ def run_process(
                 try:
                     proc.wait(timeout=min(0.05, max(0.001, deadline - time.monotonic())))
                     # Finish draining stdout after a fast process exits.
-                    if drained.wait(timeout=min(0.05, max(0, deadline - time.monotonic()))):
+                    for thread in threads:
+                        thread.join(timeout=min(0.05, max(0, deadline - time.monotonic())))
+                    if not any(thread.is_alive() for thread in threads):
                         break
                 except subprocess.TimeoutExpired:
                     continue
@@ -154,14 +174,15 @@ def run_process(
             proc.wait(timeout=10)
             raise
         finally:
-            thread.join(timeout=1)
             # On normal completion a pipe held by descendants also times out;
             # POSIX process-group cleanup handles inherited stdout writers.
-            if thread.is_alive():
-                terminate()
+            for thread, (pipe, _) in zip(threads, streams):
                 thread.join(timeout=1)
-            if not thread.is_alive():
-                proc.stdout.close()
+                if thread.is_alive():
+                    terminate()
+                    thread.join(timeout=1)
+                if not thread.is_alive():
+                    pipe.close()
         output.flush()
         size = output.seek(0, 2)
         output.seek(0)
@@ -183,11 +204,12 @@ def run_process(
         size > max_output or disk_hit,
         time.monotonic() - start,
         observed[0],
+        output_limit_exceeded=disk_hit,
     )
 
 
 class Workspace:
-    def __init__(self, root, allowed_paths=(), validate_python=False):
+    def __init__(self, root, allowed_paths=(), validate_python=False, *, preserve_mode=False):
         self.root = Path(root).resolve()
         if not self.root.is_dir():
             raise ValueError("Workspace must exist")
@@ -195,6 +217,7 @@ class Workspace:
         if type(validate_python) is not bool:
             raise ValueError("validate_python must be bool")
         self.validate_python = validate_python
+        self.preserve_mode = preserve_mode
 
     def path(self, relative, write=False):
         raw = Path(relative)
@@ -240,7 +263,18 @@ class Workspace:
             "text": "\n".join(lines[start - 1 : start - 1 + count]),
         }
 
-    def edit(self, path, expected_hash, content=None, old=None, new=None, start=None, end=None):
+    def edit(
+        self,
+        path,
+        expected_hash,
+        content=None,
+        old=None,
+        new=None,
+        start=None,
+        end=None,
+        *,
+        deadline=None,
+    ):
         p = self.path(path, write=True)
         exists = p.exists()
         data = p.read_bytes() if exists else b""
@@ -276,7 +310,7 @@ class Workspace:
             encoded = result.encode("utf-8")
             if len(encoded) > 1_000_000:
                 raise ValueError("Edit too large")
-            self._atomic_replace(p, encoded, expected_hash, actual)
+            self._atomic_replace(p, encoded, expected_hash, actual, deadline=deadline)
             return {
                 "path": path,
                 "before": actual,
@@ -312,9 +346,19 @@ class Workspace:
         encoded = result.encode("utf-8")
         if len(encoded) > 1_000_000:
             raise ValueError("Edit too large")
-        return self._atomic_replace(p, encoded, expected_hash, actual)
+        return self._atomic_replace(p, encoded, expected_hash, actual, deadline=deadline)
 
-    def _atomic_replace(self, p, encoded, expected_hash, actual):
+    def replace_source(self, path, expected_hash, data, *, deadline=None):
+        """Publish verified source bytes, retaining the caller's version guard."""
+        p = self.path(path, write=True)
+        if not p.is_file() or p.stat().st_nlink != 1 or len(data) > 1_000_000:
+            raise ValueError("expected an existing unlinked source and a bounded replacement")
+        actual = sha256(p.read_bytes())
+        if actual != expected_hash:
+            raise ValueError("Concurrent edit conflict")
+        return self._atomic_replace(p, data, expected_hash, actual, deadline=deadline)
+
+    def _atomic_replace(self, p, encoded, expected_hash, actual, *, deadline=None):
         if self.validate_python:
             from infinicoder.analysis.syntax_edits import preflight
 
@@ -329,13 +373,23 @@ class Workspace:
             # Detect ordinary concurrent edits before replace; use OS isolation for hostile races.
             if (sha256(p.read_bytes()) if p.exists() else None) != expected_hash:
                 raise ValueError("Concurrent edit conflict")
+            if self.preserve_mode and actual is not None:
+                # Preserve ordinary access bits only, never special mode bits.
+                os.chmod(temp, p.stat().st_mode & 0o777)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("edit deadline exhausted before replacement")
             os.replace(temp, p)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
         return {"path": str(p.relative_to(self.root)), "before": actual, "after": sha256(encoded)}
 
-    def revision(self, excluded_paths=()):
+    def revision(self, excluded_paths=(), *, deadline=None):
+        def check_time():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("workspace revision deadline exceeded")
+
+        check_time()
         ignored = {".git", ".infinicoder", "__pycache__", ".pytest_cache"}
         excluded = tuple(p.rstrip("/") for p in excluded_paths)
         hashes = []
@@ -343,6 +397,7 @@ class Workspace:
             links = []
             regular = []
             for name in dirs:
+                check_time()
                 if name in ignored:
                     continue
                 path = Path(folder, name)
@@ -355,9 +410,11 @@ class Workspace:
                     regular.append(name)
             dirs[:] = sorted(regular)
             for name in sorted(links):
+                check_time()
                 path = Path(folder, name)
                 hashes.append(path.relative_to(self.root).as_posix() + ":link:" + os.readlink(path))
             for name in sorted(files):
+                check_time()
                 path = Path(folder, name)
                 rel = path.relative_to(self.root).as_posix()
                 if (
@@ -370,9 +427,13 @@ class Workspace:
                     hashes.append(rel + ":link:" + os.readlink(path))
                     continue
                 # Stream all files (including non-source) without a file count cutoff.
+                if deadline is not None and not path.is_file():
+                    raise ValueError("bounded revision requires regular files")
                 h = hashlib.sha256()
                 with path.open("rb") as f:
                     for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        check_time()
                         h.update(chunk)
                 hashes.append(path.relative_to(self.root).as_posix() + ":" + h.hexdigest())
+        check_time()
         return sha256("\n".join(hashes).encode())

@@ -50,9 +50,9 @@ def parse_test_summary(stdout):
         report = json.loads(stdout)
         if isinstance(report, dict) and report.get("status") in ("passed", "failed"):
             counts = {k: report.get(k, 0) for k in ("passed", "failed", "error", "skipped")}
-            valid = all(type(v) is int and v >= 0 for v in counts.values())
-            if not valid or report["status"] == "failed":
-                return {"format": "json", "passed": 0, "failed": 1}
+            code = int(report["status"] == "failed")
+            if public_report_status(code, report) == "unknown":
+                return {"format": "json", "error": 1}
             return {"format": "json", **counts}
     except (TypeError, ValueError):
         pass
@@ -99,6 +99,27 @@ def parse_test_summary(stdout):
         kind = "error" if kind == "errors" else kind
         counts[kind] = counts.get(kind, 0) + int(n)
     return {"format": "pytest-approx", **counts}
+
+
+def public_report_status(code, report):
+    """Validate a structured public probe before selecting or repairing a candidate."""
+    if type(code) is not int or not isinstance(report, dict):
+        return "unknown"
+    # Some runners echo the numeric timeout setting even for completed runs.
+    if report.get("timeout") is True or any(report.get(key) for key in (
+        "collection_error", "zero_tests", "timed_out", "truncated", "errors",
+    )):
+        return "unknown"
+    passed, failed, errors, skipped = (
+        report.get(key, 0) for key in ("passed", "failed", "error", "skipped")
+    )
+    if any(type(n) is not int or n < 0 for n in (passed, failed, errors, skipped)) or errors:
+        return "unknown"
+    if code == 1 and report.get("status") == "failed" and failed:
+        return "failed"
+    if code == 0 and report.get("status") == "passed" and passed and not failed:
+        return "passed"
+    return "unknown"
 
 
 def outcome_acceptable(summary):

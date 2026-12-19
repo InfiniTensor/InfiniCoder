@@ -16,7 +16,9 @@ from infinicoder.runtime.native_protocol import (
     FormatError,
     InterruptAgentFlow,
     LimitsExceeded,
+    Submitted,
     TimeExceeded,
+    UserInterruption,
 )
 from infinicoder.runtime.native_protocol import recursive_merge
 
@@ -41,11 +43,25 @@ class AgentConfig(BaseModel):
 
 
 class NativeAgent:
-    def __init__(self, model: Any, env: Any, *, config_class: type = AgentConfig, **kwargs):
+    def __init__(
+        self,
+        model: Any,
+        env: Any,
+        *,
+        config_class: type = AgentConfig,
+        window=None,
+        progress=None,
+        edit_review=None,
+        **kwargs,
+    ):
         """See the `AgentConfig` class for permitted keyword arguments."""
         self.config = config_class(**kwargs)
         self.messages: list[dict] = []
         self.model = model
+        self.window = window
+        self.progress = progress
+        self.edit_review = edit_review
+        self.behavior = None
         self.env = env
         self.extra_template_vars = {}
         self.logger = logging.getLogger("agent")
@@ -125,6 +141,8 @@ class NativeAgent:
                     )
                 else:
                     self.add_messages(*e.messages)
+            except UserInterruption as e:
+                raise KeyboardInterrupt("agent cancelled") from e
             except InterruptAgentFlow as e:
                 self.add_messages(*e.messages)
             except Exception as e:
@@ -142,6 +160,14 @@ class NativeAgent:
 
     def query(self) -> dict:
         """Query the model and return model messages. Override to add hooks."""
+        if self.behavior is not None and self.behavior.repair_exhausted():
+            raise LimitsExceeded(
+                {
+                    "role": "exit",
+                    "content": "RepairLimit",
+                    "extra": {"exit_status": "RepairLimit", "submission": ""},
+                }
+            )
         if 0 < self.config.step_limit <= self.n_calls or 0 < self.config.cost_limit <= self.cost:
             raise LimitsExceeded(
                 {
@@ -158,20 +184,100 @@ class NativeAgent:
                     "extra": {"exit_status": "TimeExceeded", "submission": ""},
                 }
             )
+        packet = self.window(self.messages) if self.window is not None else self.messages
         self.n_calls += 1
-        message = self.model.query(self.messages)
+        message = self.model.query(packet)
         self.cost += message.get("extra", {}).get("cost", 0.0)
         self.add_messages(message)
         return message
 
     def execute_actions(self, message: dict) -> list[dict]:
         """Execute actions in message, add observation messages, return them."""
-        outputs = [
-            self.env.execute(action) for action in message.get("extra", {}).get("actions", [])
-        ]
-        return self.add_messages(
+        outputs = []
+        event = None
+        actions = message.get("extra", {}).get("actions", [])
+        if self.behavior is not None and len(actions) == 1:
+            command = actions[0].get("command", "").strip()
+            if command == "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT":
+                advice = self._behavior_feedback(submitting=True)
+                if advice:
+                    return self.add_messages(
+                        self.model.format_message(
+                            role="user",
+                            content="Submission deferred. " + advice,
+                            extra=dict(behavior_review=True, dispatched=False),
+                        )
+                    )
+        if self.edit_review is not None and len(actions) == 1:
+            decision = self.edit_review.review(
+                actions[0],
+                self.n_calls,
+                can_retry=not self.config.step_limit or self.n_calls < self.config.step_limit,
+            )
+            if decision is not None:
+                feedback = self.add_messages(
+                    self.model.format_message(
+                        role="user",
+                        content="Command not executed. " + decision.guidance,
+                        extra=dict(edit_review=decision.reason, dispatched=False),
+                    )
+                )
+                if decision.stop:
+                    self.add_messages(
+                        dict(
+                            role="exit",
+                            content="EditScopeStalled",
+                            extra=dict(exit_status="EditScopeStalled", submission=""),
+                        )
+                    )
+                return feedback
+        for action in actions:
+            try:
+                output = self.env.execute(action)
+            except Submitted:
+                # A successful command can edit and submit in the same action.
+                if self.progress is not None:
+                    self.progress.observe(action, dict(returncode=0, output=""))
+                raise
+            outputs.append(output)
+            if self.progress is not None:
+                event = self.progress.observe(action, output)
+        observations = self.add_messages(
             *self.model.format_observation_messages(message, outputs, self.get_template_vars())
         )
+        if event:
+            if event["stop"]:
+                self.add_messages(
+                    dict(
+                        role="exit",
+                        content="NoProgress",
+                        extra=dict(exit_status="NoProgress", submission="", progress=event),
+                    )
+                )
+            else:
+                advice = {
+                    "identical_write": (
+                        "The file already contains these bytes. Do not rewrite it again. "
+                        "Run one small check comparing actual and expected values, "
+                        "then change only the failing expression or submit if correct."
+                    ),
+                    "probe_setup": (
+                        "The temporary diagnostic keeps failing during setup. "
+                        "Try a different check or submit the current edit."
+                    ),
+                    "repeated_observation": (
+                        "The same command returned the same result four times. "
+                        "Use a different approach or submit the current edit. Four more "
+                        "identical results without a workspace change will end this run."
+                    ),
+                }
+                observations[-1]["content"] += "\n" + advice[event["reason"]]
+        return observations
+
+    def _behavior_feedback(self, **trigger):
+        if self.n_calls >= self.config.step_limit - 1:
+            return None
+        return self.behavior.observe(self.n_calls, **trigger)
 
     def serialize(self, *extra_dicts) -> dict:
         """Serialize agent state to a json-compatible nested dictionary for saving."""
