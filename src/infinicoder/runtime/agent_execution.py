@@ -20,6 +20,10 @@ from infinicoder.planning.task_contract import TaskSpec, validate_task_spec
 NATIVE_CORE = "native_infinilm_v1"
 
 
+class CoreDeadline(KeyboardInterrupt):
+    """Exhausted Native coding budget. Never retry against the final-check reserve."""
+
+
 class UnsupportedCore(ValueError):
     """The selected core cannot preserve the requested execution contract."""
 

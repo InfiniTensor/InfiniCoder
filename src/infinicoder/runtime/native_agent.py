@@ -76,6 +76,7 @@ class NativeAgent:
             self.env.get_template_vars(),
             self.model.get_template_vars(),
             {
+                "guarded_edits": getattr(self.env, "delivery_checkpoint", None) is not None,
                 "n_model_calls": self.n_calls,
                 "model_cost": self.cost,
                 "elapsed_seconds": int(time.time() - self._start_time),

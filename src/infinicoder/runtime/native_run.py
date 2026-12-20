@@ -15,6 +15,7 @@ from infinicoder.execution.workspace_tools import ProcessCancelled
 from infinicoder.memory.native_memory import MemoryCapacityError
 from infinicoder.models.model_client import ProviderError
 from infinicoder.runtime.agent_execution import (
+    CoreDeadline,
     CoreOutcome,
     FinalAcceptance,
     ModelBinding,
@@ -25,10 +26,6 @@ from infinicoder.runtime.agent_execution import (
     UnsupportedCore,
     validate_native_request,
 )
-
-
-class CoreDeadline(KeyboardInterrupt):
-    """Non-retryable by the Native core, including its network retry backoff."""
 
 
 def _supports_behavior_review(adapter):

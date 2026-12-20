@@ -26,9 +26,13 @@ _INSTALL = re.compile(
     rf"""(?:cp|mv)[ \t]+(?:--[ \t]+)?(?P<q>['"]?)(?P<tmp>/tmp/{_PATH})(?P=q)[ \t]+{_DEST}"""
 )
 _FILE = r"[\w/-]+(?:\.[\w-]+)+"
+_SCOPE_HEADER = (
+    r"(?:^|[.!?]\s+|\n)(?:only (?:edit|modify|change)|(?:edit|modify|change) only|"
+    r"allowed scope:\s*([\w.]+) in)"
+)
 _ONLY = re.compile(
-    rf"(?:^|[.!?]\s+|\n)(?:only (?:edit|modify|change)|(?:edit|modify|change) only|"
-    rf"allowed scope:\s*([\w.]+) in)\s+({_FILE})(?=\.?(?:\s*$|\s*\n)|\.\s)",
+    _SCOPE_HEADER +
+    rf"\s+([`'\"]?)((?:\./|/workspace/)?{_FILE})\2(?=\.?(?:\s*$|\s*\n)|\.\s)",
     re.IGNORECASE,
 )
 _FILES = re.compile(r"(?im)(?:^|[.!?]\s+)allowed source paths:\s*(\[[^\]\n]{1,2048}\])")
@@ -96,14 +100,18 @@ def _source_scope(task, workspace):
     """Accept explicit, unambiguous file declarations only as task guidance."""
     groups = []
     declarations = _ONLY.findall(task)
-    functions = [name for name, _ in declarations if name]
+    functions = [name for name, _, _ in declarations if name]
     if (
-        len(set(functions)) > 1
+        len(declarations) != len(re.findall(_SCOPE_HEADER + r"\b", task, re.I))
+        or len(set(functions)) > 1
         or len(functions) != len(re.findall(r"(?i)\ballowed scope:", task))
         or len(_FILES.findall(task)) != len(re.findall(r"(?i)\ballowed source paths:", task))
     ):
         return None
-    for name, path in declarations:
+    for name, _, path in declarations:
+        path = _relative(path)
+        if path is None:
+            return None
         # A bare dotted identifier can designate a Python symbol, not a file.
         if not name and "/" not in path and re.fullmatch(r"\w+(?:\.\w+)+", path):
             try:

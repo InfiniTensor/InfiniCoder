@@ -219,8 +219,6 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         if not match:
             omissions.add("unsupported_test_path")
             continue
-        if files or cases:
-            omissions.add("multiple_test_scopes")
         files += 1
         if files > 2:
             omissions.add("file_limit")
@@ -239,4 +237,6 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
             omissions.add("partial_test_file")
         for node, name in examples:
             add(node, name, path, node.lineno)
+    if files > 1 or len({row["source"] for row in origins}) > 1:
+        omissions.add("multiple_test_scopes")
     return cases, origins, hashes

@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import time
 
-from infinicoder.runtime.agent_execution import UnsupportedCore
+from infinicoder.runtime.agent_execution import CoreDeadline, UnsupportedCore
 from infinicoder.runtime.shell_control import checked_shell_command
 from infinicoder.execution.workspace_tools import run_process
 
@@ -447,7 +447,7 @@ class NativeSandboxExecution:
                     with transaction as result:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            raise TimeoutError("command deadline exhausted during preparation")
+                            raise CoreDeadline("command deadline exhausted during preparation")
                         process = run_process(
                             self.command_argv(argv),
                             cwd=str(workspace),

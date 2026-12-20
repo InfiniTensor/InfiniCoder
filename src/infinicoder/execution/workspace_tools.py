@@ -447,7 +447,7 @@ class Workspace:
                 path = Path(folder, name)
                 rel = path.relative_to(self.root).as_posix()
                 if (
-                    name.startswith(".ic-edit-")
+                    (not modes and name.startswith(".ic-edit-"))
                     or path.suffix == ".pyc"
                     or any(rel == p or rel.startswith(p + "/") for p in excluded)
                 ):

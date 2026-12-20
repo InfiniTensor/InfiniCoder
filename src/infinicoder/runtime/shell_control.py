@@ -31,6 +31,8 @@ _COMPOUND = frozenset(
     )
 )
 _SHELLS = frozenset(("sh", "bash", "dash", "zsh", "ksh", "fish"))
+# Only these utilities treat shell names as data, never as a nested command.
+_DATA_COMMANDS = frozenset("cat cp mv ls grep echo printf tee head tail wc diff cmp".split())
 _VALUE = re.compile(r"\$\{[A-Za-z_]\w*\}|\$\(\([0-9 \t+*/%<>&|^~!-]+\)\)")
 _HERE = re.compile(
     r"""<<[ \t]*(['"]?)([A-Za-z_]\w*)\1[ \t]*([^\n]*)\n"""
@@ -166,6 +168,8 @@ def _classify(command, *, guarded):
             continue
         if c in "&|;<>":
             finish_word()
+            if guarded and command_start and c in "<>":
+                return result("unknown", "redirect_before_executable", i, c)
             if command.startswith((";&", ";;&"), i):
                 return result("unknown", "unsupported_case_control", i, command[i : i + 3])
             operator = next(
@@ -191,11 +195,14 @@ def _classify(command, *, guarded):
     if quote is not None:
         return result("unknown", "unclosed_quote", quote_start, quote)
     finish_word()
+    data_arguments = False
     for value, position, first in words:
         if guarded and first and value in ("!", "set", "shopt", "exec"):
             return result("unknown", "unverified_exit_status", position, value)
         executor = value.rsplit("/", 1)[-1]
-        if (first or not guarded) and (executor in _SHELLS or value in ("eval", "source")):
+        if first:
+            data_arguments = guarded and executor in _DATA_COMMANDS
+        if not data_arguments and (executor in _SHELLS or value in ("eval", "source")):
             return result("unknown", "unsupported_shell_executor_word", position, value)
         if first and (value in _COMPOUND or value in (".", "trap")):
             return result("unknown", "unsupported_compound_command", position, value)

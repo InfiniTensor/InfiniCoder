@@ -198,31 +198,45 @@ class CpuExecution(NativeSandboxExecution):
             self.checked = Path(request.workspace).resolve()
 
 
-def _unchanged_inputs(inputs, outputs, original):
-    """Allow build outputs and SQLite WAL-index refreshes, never database or WAL edits."""
+def _refreshed_wal_index(original, checked, name):
+    """SQLite may rebuild WAL-index metadata during read-only access.
+
+    https://www.sqlite.org/walformat.html describes the 136-byte header.
+    Database pages, WAL frames and the index payload must stay identical.
+    """
+    db = Path(original) / name[:-4]
+    wal = Path(str(db) + "-wal")
+    before, after = Path(original) / name, Path(checked) / name
+    if any(p.is_symlink() or not p.is_file() for p in (db, wal, before, after)):
+        return False
+    if before.stat().st_size != after.stat().st_size or before.stat().st_size < 32768:
+        return False
+    with db.open("rb") as data, wal.open("rb") as log:
+        if data.read(16) != b"SQLite format 3\0" or log.read(4) not in (b"7\x7f\x06\x82", b"7\x7f\x06\x83"):
+            return False
+    with before.open("rb") as a, after.open("rb") as b:
+        old, new = a.read(136), b.read(136)
+        if old[:4] != (3007000).to_bytes(4, sys.byteorder) or new[:4] != old[:4]:
+            return False
+        if new[:48] != new[48:96] or new[12:40] != old[12:40]:
+            return False
+        while block := a.read(1024 * 1024):
+            if b.read(len(block)) != block:
+                return False
+    return True
+
+
+def _unchanged_inputs(inputs, outputs, original, checked):
     for name, value in inputs.items():
         if outputs.get(name) == value:
             continue
-        # SQLite rebuilds its shared index even for mode=ro on a copied WAL
-        # database. Recognize the set from the untouched input, not just a suffix.
-        if not name.endswith("-shm") or name not in outputs:
-            return False
-        db = name[:-4]
-        if db not in inputs or db + "-wal" not in inputs:
-            return False
-        if outputs[name].partition(":")[0] != value.partition(":")[0]:
-            return False
-        for relative, headers in (
-            (db, (b"SQLite format 3\0",)),
-            (db + "-wal", (b"7\x7f\x06\x82", b"7\x7f\x06\x83")),
-            (name, ((3007000).to_bytes(4, sys.byteorder),)),
+        if not (
+            name.endswith("-shm") and name in outputs
+            and name[:-4] in inputs and name[:-4] + "-wal" in inputs
+            and outputs[name].partition(":")[0] == value.partition(":")[0]
+            and _refreshed_wal_index(original, checked, name)
         ):
-            path = Path(original) / relative
-            if not path.is_file() or path.is_symlink():
-                return False
-            with path.open("rb") as stream:
-                if stream.read(len(headers[0])) not in headers:
-                    return False
+            return False
     return True
 
 
@@ -310,7 +324,7 @@ class ScriptAcceptance:
         missing = [p for p in request.spec.required_artifacts if not (deliverable / p).is_file()]
         outputs = {} if inputs is not None else None
         after = revision(deadline=deadline, manifest=outputs)
-        if inputs is not None and not _unchanged_inputs(inputs, outputs, request.workspace):
+        if inputs is not None and not _unchanged_inputs(inputs, outputs, request.workspace, snapshot.dir):
             acceptable = False
             reason = "independent check modified or removed a staged input"
         passed = (

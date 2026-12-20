@@ -109,7 +109,8 @@ class BehaviorReviewTests(unittest.TestCase):
         review = self.review(task.format("totals.py"))
         self.assertEqual(review.target.path, "totals.py")
         self.assertEqual(len(review.cases), 1)
-        self.assertIsNone(self.review(task.format("layout.py")))
+        for path in ("layout.py", "./layout.py", "`layout.py`"):
+            self.assertIsNone(self.review(task.format(path)))
         explicit = self.review("Only edit totals.py.\nassert layout.size([1]) == 1")
         self.assertEqual(explicit.cases, review.cases)
 
@@ -466,6 +467,7 @@ class BehaviorReviewTests(unittest.TestCase):
     def test_guarded_commands_distinguish_data_from_unchecked_producers(self):
         with self.isolated() as (review, env):
             for command in (
+                "env bash -c 'echo partial > totals.py; false; true'",
                 "cat <(echo 'def size(values): return 1'; exit 7) > totals.py",
                 'out=totals.py; printf %s "$(false)" > "${out}"',
                 "cat > totals.py <<EOF\n$(false)\nEOF",
@@ -618,6 +620,8 @@ class BehaviorReviewTests(unittest.TestCase):
             self.assertTrue(self.review(task).omissions)
         path.write_text(f"import totals\ndef test_a(): {assertion}\n")
         self.assertFalse(self.review(task).omissions)
+        for mixed in (task + "\n" + assertion, assertion + "\n" + task):
+            self.assertIn("multiple_test_scopes", self.review(mixed).omissions)
         path.with_name("conftest.py").write_text("import totals\n")
         review = self.review("Fix totals.size. Preserve interfaces.\nPublic tests: tests/test_size.py")
         self.assertIn("external_test_setup", review.omissions)

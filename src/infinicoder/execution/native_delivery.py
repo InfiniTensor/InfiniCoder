@@ -9,6 +9,7 @@ import time
 
 from infinicoder.execution.workspace_tools import Workspace, sha256
 from infinicoder.runtime.agent_execution import (
+    CoreDeadline,
     FinalAcceptance,
     UnsupportedCore,
     validate_native_request,
@@ -52,17 +53,31 @@ class EditCheckpoint:
         """
         self.managed = True
 
-        def copy(source, destination):
+        def check_time():
             if time.monotonic() >= deadline:
-                raise TimeoutError("action snapshot deadline exceeded")
-            return shutil.copy2(source, destination)
+                raise CoreDeadline("action snapshot deadline exceeded")
+
+        def entries(folder, names):
+            check_time()
+            return ()
+
+        def copy(source, destination):
+            check_time()
+            path = Path(source)
+            if not path.is_file() or path.stat().st_nlink != 1:
+                raise UnsupportedCore("transaction requires regular, unlinked files")
+            with path.open("rb") as src, open(destination, "xb") as dst:
+                while chunk := src.read(1024 * 1024):
+                    check_time()
+                    dst.write(chunk)
+            shutil.copystat(source, destination)
 
         with ExitStack() as stack:
             backups = []
             for root in (self.root, Path(scratch)):
                 temp = stack.enter_context(TemporaryDirectory(dir=root.parent, prefix=".action-"))
                 backup = Path(temp) / "before"
-                shutil.copytree(root, backup, symlinks=True, copy_function=copy)
+                shutil.copytree(root, backup, symlinks=True, copy_function=copy, ignore=entries)
                 backups.append((root, backup))
             result = {}
             commit = False
