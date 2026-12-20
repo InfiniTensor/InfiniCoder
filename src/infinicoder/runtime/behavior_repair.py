@@ -1,6 +1,6 @@
 """Isolate a post-submission repair without starting a second agent loop."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -26,6 +26,26 @@ class RepairTrial(ExitStack):
             return False
         remaining = self.review.request.transport_adapter.remaining_physical_calls()
         return remaining <= self.floor or self.agent.n_calls >= self.stop_at
+
+    @contextmanager
+    def _bind_checkout(self, draft):
+        """Move the editor and observers together for the lifetime of the draft."""
+        clients = (
+            self.agent.edit_review,
+            self.agent.progress,
+            getattr(self.review.request, "context_adapter", None),
+        )
+        bindings = [(client, client.workspace) for client in clients if client is not None]
+        if any(Path(root).resolve() != self.original.root.resolve() for _, root in bindings):
+            raise ValueError("repair observers must share the submitted workspace")
+        with self.agent.env.bind_repair(draft, self.checkpoint):
+            try:
+                for client, _ in bindings:
+                    client.workspace = draft
+                yield
+            finally:
+                for client, root in reversed(bindings):
+                    client.workspace = root
 
     def begin(self, evidence):
         if self.draft is not None:
@@ -59,24 +79,15 @@ class RepairTrial(ExitStack):
             return False
         self.floor = available - limit
         self.stop_at = self.agent.n_calls + limit
-        self.enter_context(
-            transport.limit_request(
+        self.checkpoint = EditCheckpoint(draft, target.path, evidence.digest)
+        with ExitStack() as bindings:
+            bindings.enter_context(transport.limit_request(
                 output_tokens=request.model_profile.output_reserve,
                 absolute_deadline=review.deadline,
                 max_physical_calls=limit,
-            )
-        )
-        self.checkpoint = EditCheckpoint(draft, target.path, evidence.digest)
-        self.enter_context(self.agent.env.bind_repair(draft, self.checkpoint))
-        for obj, attr in (
-            (review, "root"),
-            (self.agent.edit_review, "workspace"),
-            (self.agent.progress, "workspace"),
-            (getattr(request, "context_adapter", None), "workspace"),
-        ):
-            if obj is not None:
-                self.callback(setattr, obj, attr, getattr(obj, attr))
-                setattr(obj, attr, draft)
+            ))
+            bindings.enter_context(self._bind_checkout(draft))
+            self.enter_context(bindings.pop_all())
         self.draft = draft
         self.revision = revision
         self.digest = evidence.digest

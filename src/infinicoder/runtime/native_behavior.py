@@ -203,7 +203,6 @@ class BehaviorReview:
         self.repairs = 0
         self.checks = 0
         self.warned = set()
-        self.root = request.workspace
         self.trial = None
         self.pending = None
 
@@ -229,6 +228,12 @@ class BehaviorReview:
 
     def repair_exhausted(self):
         return self.trial is not None and self.trial.exhausted()
+
+    @property
+    def root(self):
+        if self.trial is not None and self.trial.draft is not None:
+            return self.trial.draft
+        return self.request.workspace
 
     @contextmanager
     def protect(self, agent):

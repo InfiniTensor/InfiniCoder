@@ -1,6 +1,6 @@
 """Run the InfiniCoder text-action core with caller-owned budgets and verification."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 import hashlib
 import json
@@ -93,6 +93,243 @@ def _deadline_binding(model, environment, deadline):
         model.query, environment.execute = query, execute
 
 
+def _create_agent(request, publication, model, environment, config, deadline, trajectory):
+    from infinicoder.runtime.native_agent import NativeAgent
+
+    if publication is not None and hasattr(environment, "delivery_checkpoint"):
+        environment.delivery_checkpoint = publication.edits
+    window = None
+    counter = getattr(request.transport_adapter, "counter", None)
+    if request.context_adapter is None and callable(counter):
+        from infinicoder.memory.native_window import NativeWindow
+
+        window = NativeWindow(
+            counter,
+            model._prepare_messages_for_api,
+            request.model_profile.input_budget(),
+            deadline,
+            policy=request.loop_policy,
+        )
+    from infinicoder.runtime.native_progress import NativeProgress
+
+    progress = publication
+    plain = request.context_adapter is None or getattr(
+        request.context_adapter, "use_plain_window", False
+    )
+    if plain and request.loop_policy.detect_stalls:
+        progress = NativeProgress(request.workspace, publication)
+    edit_review = None
+    if plain and request.loop_policy.review_edits and publication is None:
+        from infinicoder.runtime.native_edit_review import NativeEditReview
+
+        edit_review = NativeEditReview(request.spec, request.workspace, deadline)
+    return NativeAgent(
+        model,
+        environment,
+        edit_review=edit_review,
+        window=window,
+        progress=progress,
+        **(
+            config["agent"]
+            | dict(
+                step_limit=request.budget.max_model_calls,
+                wall_time_limit_seconds=max(1, int(request.budget.wall_seconds)),
+                cost_limit=0,
+                output_path=trajectory,
+            )
+        ),
+    )
+
+
+def _public_task(request, command, scope_adapter, state):
+    public_operation = None
+    if isinstance(command, PublicTaskContext):
+        public_operation, command = command.operation, command.binding
+    if isinstance(command, NativeTaskBinding):
+        if command.task != request.spec.task:
+            raise UnsupportedCore(
+                "verbatim binding changed the public TaskSpec task"
+            )
+        task, mode, identity = command.task, "caller_verbatim", command.identity
+    elif isinstance(command, str) and command.strip():
+        # Preserve the legacy public packet exactly.
+        task = (
+            request.spec.task
+            + "\nWorking directory: /workspace. Independent acceptance command:\n"
+            + command
+        )
+        mode, identity = (
+            "legacy_public_command",
+            request.acceptance_adapter.identity,
+        )
+    else:
+        raise UnsupportedCore(
+            "public task context must yield a command or NativeTaskBinding"
+        )
+    describe_scope = (
+        scope_adapter.public_contract if scope_adapter is not None else None
+    )
+    if callable(describe_scope):
+        task += "\nCaller task contract:\n" + json.dumps(
+            describe_scope(request), ensure_ascii=False
+        )
+    (state / "native-public-task.json").write_text(
+        json.dumps(
+            dict(
+                mode=mode,
+                identity=identity,
+                task=task,
+                task_sha256=hashlib.sha256(task.encode()).hexdigest(),
+                spec_task_sha256=hashlib.sha256(
+                    request.spec.task.encode()
+                ).hexdigest(),
+                final_acceptance="Independent verifier still required;public task binding is not resolution evidence.",
+            ),
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return task, mode, public_operation
+
+
+def _specialist_handoff(request, agent, task, state):
+    from infinicoder.domains.operator.native_implementation_provider import (
+        NativeImplementationProvider,
+    )
+    from infinicoder.collaboration.implementation_handoff import (
+        prepare_specialist_handoff,
+        consume_specialist_handoff,
+    )
+
+    receipt = None
+    if type(
+        request.context_adapter
+    ) is NativeImplementationProvider and getattr(
+        request.context_adapter.handoff_policy, "enabled", False
+    ):
+        receipt = prepare_specialist_handoff(
+            request.context_adapter, _initial_messages(agent, task)
+        )
+    if receipt is not None and consume_specialist_handoff(
+        request.context_adapter, receipt
+    ):
+        # No agent query took place and no assistant
+        # Submit was fabricated. Final is unchanged.
+        agent.messages = _initial_messages(agent, task)
+        return dict(
+            exit_status="SpecialistHandoff",
+            submission="",
+            specialist_handoff_ref=str(
+                state / "native-specialist-handoff.json"
+            ),
+            soft_aspirations_not_established=receipt.soft_aspirations_not_established,
+        )
+    return None
+
+
+def _bind_behavior(request, editor, deadline, *, scoped, operation, mode):
+    """The built-in plain loop may offer one independently verifiable repair."""
+    transport = request.transport_adapter
+    if (
+        editor is None or not request.loop_policy.verify_behavior
+        or scoped or request.planning_adapter is not None
+        or operation is not None or request.analogy_repair is not None
+        or mode != "caller_verbatim" or request.budget.max_model_calls < 6
+        or not _supports_behavior_review(request.context_adapter)
+        or not callable(getattr(transport, "limit_request", None))
+        or not callable(getattr(transport, "remaining_physical_calls", None))
+    ):
+        return None
+    from infinicoder.execution.native_cpu import ScriptAcceptance
+    from infinicoder.runtime.native_behavior import BehaviorReview
+
+    if getattr(type(request.acceptance_adapter), "verify", None) is not ScriptAcceptance.verify:
+        return None
+    return BehaviorReview.bind(request, editor, deadline)
+
+
+@contextmanager
+def _coding_session(request, agent, task, deadline, scope, publication, operation, mode):
+    """Own task-scoped bindings. Unwind all tools before selecting an overlay."""
+    from infinicoder.memory.native_single_history import NativeSinglePhaseHistory
+    from infinicoder.runtime.native_progress import NativeProgress
+
+    context = request.context_adapter
+    model, environment = agent.model, agent.env
+    query = model.query
+    with ExitStack() as stack:
+        bind_task = getattr(context, "bind_public_task", None)
+        if callable(bind_task):
+            stack.enter_context(bind_task(task))
+        if type(context) is NativeSinglePhaseHistory:
+            stack.enter_context(context.bind_for_task(
+                request, model, environment, deadline, public_task=task
+            ))
+        elif context is not None:
+            stack.enter_context(context.bind(request, model, environment, deadline))
+        public = stack.enter_context(operation.bind(request, deadline)) if operation is not None else None
+        window = agent.window or getattr(context, "plain_window", None)
+        if isinstance(agent.progress, NativeProgress):
+            agent.progress.window = window
+        if publication is not None:
+            publication.recovery = getattr(window, "recovery", None)
+
+        plan = request.planning_adapter
+        if plan is not None:
+            plan.prepare_plan(
+                request, model, environment, query=query, public_task=task,
+                initial_messages=lambda: _initial_messages(agent, task),
+            )
+            agent.config.step_limit = request.budget.max_model_calls - plan.planning_query_calls
+        agent.behavior = _bind_behavior(
+            request, agent.edit_review, deadline,
+            scoped=scope is not None, operation=operation, mode=mode,
+        )
+        auxiliary = None
+        bind_auxiliary = getattr(context, "bind_auxiliary_calls", None)
+        if callable(bind_auxiliary):
+            auxiliary = AuxiliaryCallBudget(
+                request, agent, query, deadline, raw_query=model._query,
+                prepare=model._prepare_messages_for_api, public_task=task,
+            )
+        for bind, value in (
+            (getattr(context, "bind_public_operation", None), public),
+            (getattr(context, "bind_sdk_agent", None), agent),
+            (bind_auxiliary, auxiliary),
+        ):
+            if callable(bind):
+                stack.enter_context(bind(value))
+        if scope is not None and callable(scope.bind_model):
+            stack.enter_context(scope.bind_model(request, model))
+        stack.enter_context(_deadline_binding(model, environment, deadline))
+        yield auxiliary
+
+
+def _verify_submission(request, scope, behavior, publication, *, completed, recovery):
+    """One terminal decision. Never retry a rejected overlay on a different tree."""
+    verify_scope = scope.verify_scope if scope is not None else None
+    if callable(verify_scope):
+        verify_scope(request)
+    receipt = None
+    pending = behavior is not None and behavior.pending is not None
+    if publication is not None:
+        if pending or not (completed or recovery):
+            raise ValueError("no unambiguous single-file delivery")
+        final, receipt = publication.verify(recovery=recovery)
+    elif pending:
+        if not completed:
+            raise ValueError("isolated repair interrupted before verification")
+        final = behavior.verify_pending()
+    else:
+        final = request.acceptance_adapter.verify(request)
+    if not isinstance(final, FinalAcceptance):
+        raise TypeError("independent verifier must return FinalAcceptance")
+    if callable(verify_scope):
+        verify_scope(request)
+    return final, receipt
+
+
 class NativeRunCore:
     def run(self, request):
         validate_native_request(request)
@@ -141,7 +378,7 @@ class NativeRunCore:
         return self._run(request, state, marker, deadline, scope_adapter, None)
 
     def _run(self, request, state, marker, deadline, scope_adapter, publication):
-        from infinicoder.runtime.native_agent import NativeAgent
+        from infinicoder.runtime.native_progress import NativeProgress
         from infinicoder.models.infinilm_client import InfiniLMTextModel, default_config
 
         config = default_config()
@@ -189,259 +426,28 @@ class NativeRunCore:
                     else nullcontext()
                 )
                 with delivery, request.execution_adapter.open(request, deadline) as environment:
-                    if publication is not None and hasattr(environment, "delivery_checkpoint"):
-                        environment.delivery_checkpoint = publication.edits
-                    window = None
-                    counter = getattr(request.transport_adapter, "counter", None)
-                    if request.context_adapter is None and callable(counter):
-                        from infinicoder.memory.native_window import NativeWindow
-
-                        window = NativeWindow(
-                            counter,
-                            model._prepare_messages_for_api,
-                            request.model_profile.input_budget(),
-                            deadline,
-                            policy=request.loop_policy,
-                        )
-                    from infinicoder.runtime.native_progress import NativeProgress
-
-                    progress = publication
-                    plain = request.context_adapter is None or getattr(
-                        request.context_adapter, "use_plain_window", False
+                    agent = _create_agent(
+                        request, publication, model, environment, config, deadline, trajectory
                     )
-                    if plain and request.loop_policy.detect_stalls:
-                        progress = NativeProgress(request.workspace, publication)
-                    edit_review = None
-                    if plain and request.loop_policy.review_edits and publication is None:
-                        from infinicoder.runtime.native_edit_review import NativeEditReview
-
-                        edit_review = NativeEditReview(request.spec, request.workspace, deadline)
-                    agent = NativeAgent(
-                        model,
-                        environment,
-                        edit_review=edit_review,
-                        window=window,
-                        progress=progress,
-                        **(
-                            config["agent"]
-                            | dict(
-                                step_limit=request.budget.max_model_calls,
-                                wall_time_limit_seconds=max(1, int(request.budget.wall_seconds)),
-                                cost_limit=0,
-                                output_path=trajectory,
-                            )
-                        ),
-                    )
-                    # The acceptance context exposes the caller original public
-                    # command, not private tests or a model-defined pass signal.
+                    repair = request.analogy_repair
                     with request.acceptance_adapter.public_command(request, deadline) as command:
-                        public_operation = None
-                        if isinstance(command, PublicTaskContext):
-                            public_operation, command = command.operation, command.binding
-                        if isinstance(command, NativeTaskBinding):
-                            if command.task != request.spec.task:
-                                raise UnsupportedCore(
-                                    "verbatim binding changed the public TaskSpec task"
-                                )
-                            task, mode, identity = command.task, "caller_verbatim", command.identity
-                        elif isinstance(command, str) and command.strip():
-                            # Preserve the frozen139-143 public packet exactly.
-                            task = (
-                                request.spec.task
-                                + "\nWorking directory: /workspace. Independent acceptance command:\n"
-                                + command
-                            )
-                            mode, identity = (
-                                "legacy_public_command",
-                                request.acceptance_adapter.identity,
-                            )
-                        else:
-                            raise UnsupportedCore(
-                                "public task context must yield a command or NativeTaskBinding"
-                            )
-                        repair = request.analogy_repair
+                        task, mode, public_operation = _public_task(request, command, scope_adapter, state)
                         original_source = repair.capture(request) if repair is not None else None
-                        describe_scope = (
-                            scope_adapter.public_contract if scope_adapter is not None else None
-                        )
-                        if callable(describe_scope):
-                            task += "\nCaller task contract:\n" + json.dumps(
-                                describe_scope(request), ensure_ascii=False
-                            )
-                        (state / "native-public-task.json").write_text(
-                            json.dumps(
-                                dict(
-                                    mode=mode,
-                                    identity=identity,
-                                    task=task,
-                                    task_sha256=hashlib.sha256(task.encode()).hexdigest(),
-                                    spec_task_sha256=hashlib.sha256(
-                                        request.spec.task.encode()
-                                    ).hexdigest(),
-                                    final_acceptance="Independent verifier still required;public task binding is not resolution evidence.",
-                                ),
-                                ensure_ascii=False,
-                                indent=2,
-                            ),
-                            encoding="utf-8",
-                        )
-                        from infinicoder.memory.native_single_history import (
-                            NativeSinglePhaseHistory,
-                        )
-
-                        if type(request.context_adapter) is NativeSinglePhaseHistory:
-                            memory = request.context_adapter.bind_for_task(
-                                request, model, environment, deadline, public_task=task
-                            )
-                        else:
-                            memory = (
-                                request.context_adapter.bind(request, model, environment, deadline)
-                                if request.context_adapter is not None
-                                else nullcontext()
-                            )
-                        operation = (
-                            public_operation.bind(request, deadline)
-                            if public_operation is not None
-                            else nullcontext(None)
-                        )
-                        original_query = model.query
-                        bind_task = getattr(request.context_adapter, "bind_public_task", None)
-                        task_binding = bind_task(task) if callable(bind_task) else nullcontext()
-                        with task_binding, memory, operation as bound_public_operation:
-                            # Observers create their window on entering the memory binding.
-                            active_window = window or getattr(
-                                request.context_adapter, "plain_window", None
-                            )
-                            if isinstance(progress, NativeProgress):
-                                progress.window = active_window
-                            if publication is not None:
-                                publication.recovery = getattr(active_window, "recovery", None)
-                            bind_public = getattr(
-                                request.context_adapter, "bind_public_operation", None
-                            )
-                            observation = (
-                                bind_public(bound_public_operation)
-                                if callable(bind_public)
-                                else nullcontext()
-                            )
-                            if request.planning_adapter is not None:
-                                request.planning_adapter.prepare_plan(
-                                    request,
-                                    model,
-                                    environment,
-                                    query=original_query,
-                                    public_task=task,
-                                    initial_messages=lambda: _initial_messages(agent, task),
-                                )
-                                agent.config.step_limit = (
-                                    request.budget.max_model_calls
-                                    - request.planning_adapter.planning_query_calls
-                                )
-                            bind_agent = getattr(request.context_adapter, "bind_sdk_agent", None)
-                            sdk_context = (
-                                bind_agent(agent) if callable(bind_agent) else nullcontext()
-                            )
-                            bind_auxiliary = getattr(
-                                request.context_adapter, "bind_auxiliary_calls", None
-                            )
-                            review_behavior = (
-                                request.loop_policy.verify_behavior
-                                and edit_review is not None
-                                and _supports_behavior_review(request.context_adapter)
-                                and request.planning_adapter is None
-                                and scope_adapter is None
-                                and public_operation is None
-                                and repair is None
-                                and mode == "caller_verbatim"
-                                and request.budget.max_model_calls >= 6
-                                and callable(
-                                    getattr(request.transport_adapter, "limit_request", None)
-                                )
-                                and callable(
-                                    getattr(
-                                        request.transport_adapter, "remaining_physical_calls", None
-                                    )
-                                )
-                            )
-                            if review_behavior:
-                                from infinicoder.execution.native_cpu import ScriptAcceptance
-                                from infinicoder.runtime.native_behavior import BehaviorReview
-
-                                # Only stage an overlay when the independent verifier
-                                # follows the workspace in the supplied request.
-                                checker = request.acceptance_adapter
-                                if getattr(type(checker), "verify", None) is ScriptAcceptance.verify:
-                                    agent.behavior = BehaviorReview.bind(request, edit_review, deadline)
-                            if callable(bind_auxiliary):
-                                auxiliary = AuxiliaryCallBudget(
-                                    request,
-                                    agent,
-                                    original_query,
-                                    deadline,
-                                    raw_query=model._query,
-                                    prepare=model._prepare_messages_for_api,
-                                    public_task=task,
-                                )
-                            auxiliary_context = (
-                                bind_auxiliary(auxiliary)
-                                if callable(bind_auxiliary)
-                                else nullcontext()
-                            )
-                            bind_scope = (
-                                scope_adapter.bind_model if scope_adapter is not None else None
-                            )
-                            scope_queries = (
-                                bind_scope(request, model)
-                                if callable(bind_scope)
-                                else nullcontext()
-                            )
-                            with (
-                                observation,
-                                sdk_context,
-                                auxiliary_context,
-                                scope_queries,
-                                _deadline_binding(model, environment, deadline),
-                            ):
-                                from infinicoder.domains.operator.native_implementation_provider import (
-                                    NativeImplementationProvider,
-                                )
-                                from infinicoder.collaboration.implementation_handoff import (
-                                    prepare_specialist_handoff,
-                                    consume_specialist_handoff,
-                                )
-
-                                receipt = None
-                                if type(
-                                    request.context_adapter
-                                ) is NativeImplementationProvider and getattr(
-                                    request.context_adapter.handoff_policy, "enabled", False
-                                ):
-                                    receipt = prepare_specialist_handoff(
-                                        request.context_adapter, _initial_messages(agent, task)
-                                    )
-                                if receipt is not None and consume_specialist_handoff(
-                                    request.context_adapter, receipt
-                                ):
-                                    # No agent query took place and no assistant
-                                    # Submit was fabricated. Final is unchanged.
-                                    agent.messages = _initial_messages(agent, task)
-                                    result = dict(
-                                        exit_status="SpecialistHandoff",
-                                        submission="",
-                                        specialist_handoff_ref=str(
-                                            state / "native-specialist-handoff.json"
-                                        ),
-                                        soft_aspirations_not_established=receipt.soft_aspirations_not_established,
-                                    )
-                                else:
-                                    coding = True
-                                    if agent.behavior is None:
-                                        result = agent.run(task)
-                                    else:
-                                        with agent.behavior.protect(agent):
-                                            result = agent.run(task)
-                                    coding = False
-                                    coding_complete = True
+                        with _coding_session(
+                            request, agent, task, deadline, scope_adapter, publication,
+                            public_operation, mode,
+                        ) as auxiliary:
+                            handoff = _specialist_handoff(request, agent, task, state)
+                            if handoff is not None:
+                                result = handoff
+                            else:
+                                coding = True
+                                behavior = agent.behavior
+                                protection = behavior.protect(agent) if behavior is not None else nullcontext()
+                                with protection:
+                                    result = agent.run(task)
+                                coding = False
+                                coding_complete = True
                     # A disconnected public client may still have a running check.
                     # Leaving public_command joins those workers before any write.
                     if coding_complete and repair is not None:
@@ -503,28 +509,15 @@ class NativeRunCore:
             result = dict(result, analogy_repair=search)
         if not interrupted:
             try:
-                verify_scope = scope_adapter.verify_scope if scope_adapter is not None else None
-                if callable(verify_scope):
-                    verify_scope(request)
-                if (
-                    coding_complete and error is None and agent is not None
-                    and agent.behavior is not None and agent.behavior.pending is not None
-                ):
-                    final = agent.behavior.verify_pending()
-                elif publication is None:
-                    final = request.acceptance_adapter.verify(request)
-                elif (coding_complete and error is None) or recovery:
-                    final, receipt = publication.verify(recovery=recovery)
+                final, receipt = _verify_submission(
+                    request, scope_adapter, agent.behavior if agent else None, publication,
+                    completed=coding_complete and error is None, recovery=recovery,
+                )
+                if receipt is not None:
                     if search and search["status"] == "staged":
                         published = receipt["published"] and receipt["candidate"] == search["change"]["after"]
                         search["status"] = "delivered" if published else "not_selected"
                     result = dict(result, delivery=receipt)
-                else:
-                    raise ValueError("isolated run interrupted before delivery")
-                if not isinstance(final, FinalAcceptance):
-                    raise TypeError("independent verifier must return FinalAcceptance")
-                if callable(verify_scope):
-                    verify_scope(request)
             except Exception as exc:
                 final = None
                 acceptance_error = f"{type(exc).__name__}: {exc}"
