@@ -99,9 +99,7 @@ def locate_target(review, task):
             if scoped and scoped.chain[-1] != chain[-1]:
                 continue
             path = chain[-1][0]
-            if review.sources and path not in review.sources:
-                continue
-            if review.directories and not path.startswith(review.directories):
+            if not review.permits_repair(path):
                 continue
             matches.append((chain, entry))
         if len(matches) == 1:
@@ -114,7 +112,7 @@ def locate_target(review, task):
                 preserve_signature=review.preserve_interfaces,
                 shared_module=function_scope(read(path), name)[1] if shared else None,
             )
-        return scoped
+        return scoped if scoped and review.permits_repair(scoped.path) else None
     except (ValueError, SyntaxError, OSError, RecursionError, StopIteration):
         return None
 
@@ -144,7 +142,7 @@ class BehaviorReview:
         target = locate_target(review, request.spec.task)
         if not target:
             return None
-        bound = cls(request, target, deadline)
+        bound = cls(request, target, deadline, review)
         if target.parameters is not None:
 
             def read(path):
@@ -179,10 +177,9 @@ class BehaviorReview:
                         omissions=sorted(bound.omissions),
                     )
                 )
-        bound.protected = set(review.protected)
         return bound
 
-    def __init__(self, request, target, deadline):
+    def __init__(self, request, target, deadline, edit_review):
         self.request = request
         self.target = target
         self.deadline = deadline
@@ -191,7 +188,7 @@ class BehaviorReview:
         self.origins = []
         self.hashes = {}
         self.omissions = set()
-        self.protected = set()
+        self.edit_review = edit_review
         self.last = None
         self.repairs = 0
         self.checks = 0
@@ -205,6 +202,9 @@ class BehaviorReview:
         pending, self.pending = self.pending, None
         event = dict(status="repair_discarded", reason="verification_error", path=pending.path)
         try:
+            if pending.path != self.target.path or not self.edit_review.permits_repair(pending.path):
+                event["reason"] = "scope"
+                raise ValueError("pending repair outside the original edit scope")
             final = pending.verify(self.request, self.request.state_dir, lambda: self.deadline)
             if final.passed:
                 event = dict(
@@ -291,10 +291,11 @@ class BehaviorReview:
         digest = sha256(raw)
         changed = digest != target.chain[-1][2]
         wrappers = target.changed_forwarders(root)
+        protected_changes = self.edit_review.protected.intersection(wrappers)
         if target.scope and not self.cases:
             revision = digest
         else:
-            if not self.cases and not self.protected.intersection(wrappers):
+            if not self.cases and not protected_changes:
                 return None
             if any(
                 sha256(source_bytes(root, path)) != h
@@ -316,10 +317,10 @@ class BehaviorReview:
         failed_case = None
         if outside:
             reason = "Changes outside the allowed function body or to its signature."
-        elif self.protected.intersection(wrappers):
+        elif protected_changes:
             reason = (
                 "A protected forwarding file changed: "
-                + ", ".join(sorted(self.protected.intersection(wrappers)))[:300]
+                + ", ".join(sorted(protected_changes))[:300]
             )
         elif (
             target.scope and not changed and re.match(r"Implement\b", self.request.spec.task, re.I)
@@ -358,5 +359,5 @@ class BehaviorReview:
         self.events.append(dict(status="repair", call=call, revision=revision, reason=reason))
         return (
             f"{reason}\nReview {symbol} in {target.path}. "
-            "Follow the requested interface and use one command per turn."
+            "Follow the requested interface. Use one foreground command per turn, without && or ||."
         )

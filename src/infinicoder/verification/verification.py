@@ -148,7 +148,7 @@ def public_cases(code, report):
             if not isinstance(name, str) or not name.strip() or len(name) > 128 or name in cases:
                 raise ValueError("missing or duplicate case identity")
             cases[name] = json.dumps(
-                [row["input"], row["expected"]], sort_keys=True, allow_nan=False
+                [row["input"], row["expected"]], allow_nan=False
             )
             actual = json.dumps(row["actual"], sort_keys=True, allow_nan=False)
             expected = json.dumps(row["expected"], sort_keys=True, allow_nan=False)

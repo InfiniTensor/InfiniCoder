@@ -6,8 +6,10 @@ multiple source roots remain ambiguous. Every hop carries a source location.
 
 import ast
 import hashlib
+import io
 from inspect import Parameter, Signature
 import re
+import tokenize
 
 
 def module_names(path, paths):
@@ -446,9 +448,41 @@ def function_scope(raw, name):
         current = matches[0]
     if isinstance(current, ast.ClassDef):
         raise ValueError("not a function")
-    first = current.body[0]
+    # AST statements omit comments and start after any decorators. Locate
+    # the suite separator in tokens, retaining the exact signature bytes.
     lines = raw.splitlines(keepends=True)
-    prefix = b"".join(lines[:first.lineno - 1]) + lines[first.lineno - 1][:first.col_offset]
-    suffix = lines[current.end_lineno - 1][current.end_col_offset:] + b"".join(lines[current.end_lineno:])
+    depth = 0
+    for token in tokenize.tokenize(io.BytesIO(raw).readline):
+        if token.start[0] < current.lineno or token.type != tokenize.OP:
+            continue
+        if token.string in "([{":
+            depth += 1
+        elif token.string in ")]}":
+            depth -= 1
+        elif token.string == ":" and depth == 0:
+            row, col = token.end
+            offset = len(token.line[:col].encode())
+            if current.returns and (row, offset) <= (
+                current.returns.end_lineno, current.returns.end_col_offset
+            ):
+                continue
+            prefix = b"".join(lines[:row - 1]) + lines[row - 1][:offset]
+            break
+    else:
+        raise ValueError("missing suite separator")
+
+    # Trailing comments indented inside the suite belong to the body.
+    # A dedented comment is outside even though tokenize delays DEDENT.
+    end = current.end_lineno
+    header = lines[current.lineno - 1].expandtabs()
+    indent = len(header) - len(header.lstrip())
+    for i in range(end, len(lines)):
+        line = lines[i].expandtabs()
+        if not line.strip():
+            continue
+        if not line.lstrip().startswith(b"#") or len(line) - len(line.lstrip()) <= indent:
+            break
+        end = i + 1
+    suffix = b"".join(lines[end:])
     body = ast.dump(ast.Module(body=current.body, type_ignores=[]))
     return hashlib.sha256(body.encode()).hexdigest(), hashlib.sha256(prefix.rstrip() + b"\0" + suffix).hexdigest()

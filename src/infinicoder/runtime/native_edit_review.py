@@ -26,8 +26,9 @@ _INSTALL = re.compile(
     rf"""(?:cp|mv)[ \t]+(?:--[ \t]+)?(?P<q>['"]?)(?P<tmp>/tmp/{_PATH})(?P=q)[ \t]+{_DEST}"""
 )
 _FILE = r"[\w/-]+(?:\.[\w-]+)+"
+_INSTRUCTION = r"(?:^|[.!?;]\s+|\n)(?:please[ \t]+)?"
 _SCOPE_HEADER = (
-    r"(?:^|[.!?]\s+|\n)(?:only (?:edit|modify|change)|(?:edit|modify|change) only|"
+    _INSTRUCTION + r"(?:only (?:edit|modify|change)|(?:edit|modify|change) only|"
     r"allowed scope:\s*([\w.]+) in)"
 )
 _ONLY = re.compile(
@@ -36,11 +37,13 @@ _ONLY = re.compile(
     re.IGNORECASE,
 )
 _FILES = re.compile(r"(?im)(?:^|[.!?]\s+)allowed source paths:\s*(\[[^\]\n]{1,2048}\])")
+_DENY = _INSTRUCTION + r"(?:(?:do not|don't|never) (?:edit|modify|change)|keep)\s+"
 _PROTECTED = re.compile(
-    rf"(?:^|[.!?]\s+|\n)(?:(?:do not (?:edit|modify|change)|never edit)\s+({_FILE})"
-    rf"|keep\s+({_FILE})\s+(?:unchanged|read-only))(?=\.?(?:\s*$|\s*\n)|\.\s)",
+    _DENY + rf"([`'\"]?)((?:\./|/workspace/)?{_FILE})\1"
+    r"(?:\s+(?:unchanged|read-only))?(?=\.?(?:\s*$|\s*\n)|\.\s)",
     re.IGNORECASE,
 )
+_DENY_PATH = re.compile(_DENY + r"[`'\"]?[\w./-]+\.\w+", re.IGNORECASE)
 _PRESERVE = re.compile(
     r"(?:^|[.!?;。！？；\n])\s*(?:please[ \t]+)?"
     r"(?:(?:keep|preserve|do not (?:modify|change|alter))[ \t]+"
@@ -94,6 +97,12 @@ def write_target(command):
                 tail = "\n".join(lines[lines.index(match["tag"]) + 1 :]).strip()
                 return _staged_target(tail, match["path"])
     return None
+
+
+def _instructions(task):
+    """Apply the same Markdown boundaries to grants and exclusions."""
+    text = re.sub(r"(?m)^[ \t]*(?:(?:[-*+>]|\d+[.)]|#{1,6})[ \t]+)*", "", task)
+    return re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
 
 
 def _source_scope(task, workspace):
@@ -158,20 +167,32 @@ class NativeEditReview:
         self.workspace = workspace
         self.deadline = deadline
         self.directories = tuple(spec.allowed_paths)
-        scope = _source_scope(spec.task, workspace)
-        self.ambiguous_scope = scope is None
+        instructions = _instructions(spec.task)
+        scope = _source_scope(instructions, workspace)
+        protected = [_relative(path) for _, path in _PROTECTED.findall(instructions)]
+        self.ambiguous_scope = (
+            scope is None or None in protected or len(protected) != len(_DENY_PATH.findall(instructions))
+        )
         self.sources, self.function = scope or ((), None)
-        self.protected = {_relative(a or b) for a, b in _PROTECTED.findall(spec.task)}
-        self.protected.discard(None)
+        self.protected = frozenset(path for path in protected if path is not None)
         self.artifacts = tuple(spec.required_artifacts)
         self.entries = ()
-        self.preserve_interfaces = bool(_PRESERVE.search(spec.task))
+        self.preserve_interfaces = bool(_PRESERVE.search(instructions))
         if self.preserve_interfaces:
             self.entries = tuple(
                 dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b", spec.task))
             )[:12]
         self.events = []
         self.advised = set()
+
+    def permits_repair(self, path):
+        """Narrow automatic edits within the caller's existing permissions."""
+        return (
+            not self.ambiguous_scope
+            and (not self.directories or path.startswith(self.directories))
+            and (not self.sources or path in self.sources)
+            and path not in self.protected
+        )
 
     def review(self, action, call, *, can_retry):
         if not (self.directories or self.sources or self.entries or self.protected):

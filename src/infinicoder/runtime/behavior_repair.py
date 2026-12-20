@@ -58,7 +58,7 @@ class RepairTrial(ExitStack):
             return False
         if "expect" not in review.cases[failed_case]:
             return False
-        if target.path in review.protected:
+        if not review.edit_review.permits_repair(target.path):
             return False
         request = review.request
         transport = request.transport_adapter

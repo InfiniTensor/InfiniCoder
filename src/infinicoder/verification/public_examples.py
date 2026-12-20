@@ -1,7 +1,6 @@
 """Freeze literal public examples before the first edit. Never execute a test file."""
 
 import ast
-import io
 import json
 import re
 import tokenize
@@ -137,23 +136,25 @@ def _task_statements(task, omissions):
     """Keep Python continuations together, including setup between prose and assertions."""
     lines = task.splitlines(keepends=True)
     start = 0
-    try:
-        # Tokenize only to group lines. Parse the original text below so
-        # punctuation in English prose cannot swallow the next assertion.
-        layout = re.sub(r"(?<=[A-Za-z])'(?=[A-Za-z])", "_", task)
-        for token in tokenize.generate_tokens(io.StringIO(layout).readline):
-            end = token.end[0]
-            if token.type == tokenize.NL and end == start + 1:
-                if not token.line.strip() or token.line.lstrip().startswith("#"):
-                    start = end
-            if token.type != tokenize.NEWLINE:
-                continue
-            yield start + 1, "".join(lines[start:end])
-            start = end
-    except (tokenize.TokenError, IndentationError):
-        omissions.add("incomplete_statement")
-    if "".join(lines[start:]).strip():
-        omissions.add("incomplete_statement")
+    while start < len(lines):
+        # Start a fresh tokenizer for each logical line. A stray apostrophe
+        # in prose must not rewrite a literal or consume the next assertion.
+        end = start + 1
+        line = lines[start].strip()
+        if not line.startswith("#") and (line.endswith("\\") or any(c in line for c in "([{")):
+            source = iter(lines[start:])
+            try:
+                for token in tokenize.generate_tokens(lambda: next(source, "")):
+                    if token.type == tokenize.ERRORTOKEN and not token.string.isspace():
+                        break
+                    if token.type == tokenize.NEWLINE:
+                        end = start + token.end[0]
+                        break
+            except (tokenize.TokenError, IndentationError):
+                if re.match(r"(?:assert\b|[\w.]+\s*\()", line):
+                    omissions.add("incomplete_statement")
+        yield start + 1, "".join(lines[start:end])
+        start = end
 
 
 def public_examples(task, entry, parameters, read, *, signature=None, omissions=None):
@@ -176,11 +177,18 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         cases.append(case)
         origins.append(dict(source=source, line=line))
 
+    # Inline code in prose is not a replayable step. Include other calls
+    # on the same module, e.g. reset(), which can also change the result.
+    owner, _, symbol = entry.rpartition(".")
+    endpoint = re.escape(symbol)
+    if owner:
+        endpoint += "|" + re.escape(owner) + r"\s*\.\s*\w+"
+    setup_call = re.compile(rf"\b(?:{endpoint})\s*\(")
     files = 0
     interrupted = False
     for number, statement in _task_statements(task, omissions):
         text = statement.strip()
-        if not text or text.startswith("#"):
+        if not text:
             continue
         if re.match(r"assert\b", text):
             if statement[:1].isspace():
@@ -189,7 +197,11 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
                 # Skipping intervening setup, calls or separate example blocks
                 # would invent a new stateful test sequence.
                 omissions.add("interrupted_sequence")
-            statements = ast.parse(text).body
+            try:
+                statements = ast.parse(text).body
+            except SyntaxError:
+                omissions.add("unsupported_assertion")
+                continue
             if len(statements) == 1:
                 add(statements[0], entry, "task", number)
             else:
@@ -211,7 +223,7 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
             for stmt in statements
         ):
             omissions.add("unsupported_test_statement")
-        if re.search(r"\b(?:assert|raises|assertRaises)\b", text):
+        if setup_call.search(text) or re.search(r"\b(?:assert|raises|assertRaises)\b", text):
             omissions.add("unsupported_test_statement")
         if not re.match(r"Public tests?\s*:", text, re.I):
             continue
