@@ -137,7 +137,8 @@ class NativeEditReview:
         self.protected.discard(None)
         self.artifacts = tuple(spec.required_artifacts)
         self.entries = ()
-        if _PRESERVE.search(spec.task):
+        self.preserve_interfaces = bool(_PRESERVE.search(spec.task))
+        if self.preserve_interfaces:
             self.entries = tuple(
                 dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b", spec.task))
             )[:12]

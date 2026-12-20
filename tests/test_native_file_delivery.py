@@ -117,6 +117,33 @@ class DeliveryTests(unittest.TestCase):
         self.check.verify.assert_not_called()
         self.assertEqual(self.source.read_bytes(), b"old")
 
+    def test_failed_writes_stay_unpublishable_after_a_successful_read(self):
+        draft = self.delivery.draft.workspace / "api.py"
+        for code in (1, 124, 143):
+            with self.subTest(code=code):
+                draft.write_text(f"partial {code}")
+                self.delivery.observe({}, dict(returncode=code))
+                self.delivery.observe({}, dict(returncode=0))
+                with self.assertRaisesRegex(ValueError, "completed edit"):
+                    self.delivery.verify()
+        self.check.verify.assert_not_called()
+        self.assertEqual(self.source.read_bytes(), b"old")
+
+    def test_temporary_move_preserves_the_status_of_the_restored_bytes(self):
+        draft = self.delivery.draft.workspace / "api.py"
+        for code in (1, 0):
+            with self.subTest(code=code):
+                draft.write_text(f"change {code}")
+                self.delivery.observe({}, dict(returncode=code))
+                checkpoint = self.delivery.checkpoint
+                self.assertEqual(checkpoint is None, code != 0)
+                moved = draft.rename(draft.with_suffix(".tmp"))
+                self.delivery.observe({}, dict(returncode=0))
+                self.assertIsNone(self.delivery.checkpoint)
+                moved.rename(draft)
+                self.delivery.observe({}, dict(returncode=0))
+                self.assertEqual(self.delivery.checkpoint, checkpoint)
+
     def test_interrupted_read_preserves_the_last_completed_edit(self):
         self.check.verify.return_value = FinalAcceptance(True, "external")
         self.delivery.observe({}, dict(returncode=0))

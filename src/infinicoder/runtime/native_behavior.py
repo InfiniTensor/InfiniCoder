@@ -24,6 +24,7 @@ class BehaviorTarget:
     scope: tuple | None = None
     signature: Signature | None = None
     shared_module: str | None = None
+    preserve_signature: bool = False
 
     @property
     def parameters(self):
@@ -36,9 +37,9 @@ class BehaviorTarget:
         return tuple(p.name for p in args), sum(p.default is Parameter.empty for p in args)
 
     def signature_changed(self, root):
-        return self.signature is not None and self.signature != public_signature(
-            self.chain, lambda path: source_bytes(root, path)
-        )
+        if not self.preserve_signature or self.signature is None:
+            return False
+        return self.signature != public_signature(self.chain, lambda path: source_bytes(root, path))
 
     @property
     def path(self):
@@ -114,8 +115,12 @@ def locate_target(review, task):
             chain = forwarding_chain(entry, read)
             if not chain:
                 continue
-            if scoped and chain[-1] != scoped.chain[-1]:
-                continue
+            if scoped:
+                # A named wrapper can itself be the writable function. Keep
+                # its public entry, but never redirect the edit to its callee.
+                if scoped.chain[-1] not in chain:
+                    continue
+                chain = chain[: chain.index(scoped.chain[-1]) + 1]
             path = chain[-1][0]
             if review.sources and path not in review.sources:
                 continue
@@ -129,6 +134,7 @@ def locate_target(review, task):
             return BehaviorTarget(
                 chain, entry, scope=scoped.scope if scoped else None,
                 signature=public_signature(chain, read),
+                preserve_signature=review.preserve_interfaces,
                 shared_module=_function_scope(read(path), name)[1] if shared else None,
             )
         return scoped
@@ -158,7 +164,8 @@ class BehaviorReview:
 
             try:
                 bound.cases, bound.origins, bound.hashes = public_examples(
-                    request.spec.task, target.entry, target.parameters, read, signature=target.signature
+                    request.spec.task, target.entry, None, read,
+                    signature=target.signature if target.preserve_signature else None,
                 )
                 required_keywords = any(
                     p.kind == Parameter.KEYWORD_ONLY and p.default is Parameter.empty
@@ -321,5 +328,5 @@ class BehaviorReview:
         self.events.append(dict(status="repair", call=call, revision=revision, reason=reason))
         return (
             f"{reason}\nReview {symbol} in {target.path}. "
-            "Preserve the declared interface and use one command per turn."
+            "Follow the requested interface and use one command per turn."
         )

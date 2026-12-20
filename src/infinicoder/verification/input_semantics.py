@@ -44,7 +44,7 @@ def add_invariants(task, parameters, cases, origins, *, allow_stream=True):
     """Augment only explicitly constrained inputs. Respect the shared case limit."""
     for case in cases:
         inputs = [*case["args"], *case.get("kwargs", {}).values()]
-        if "iterator" not in case and any(isinstance(a, (list, dict)) for a in inputs):
+        if any(isinstance(a, (list, dict)) for a in inputs):
             if re.search(
                 r"(?:^|[.;]\s+)(?:do not mutate (?:arguments|inputs)|no (?:input )?mutation)"
                 r"(?=[.;]|$)",

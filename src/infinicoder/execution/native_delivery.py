@@ -32,27 +32,41 @@ class EditCheckpoint:
     def __init__(self, root, path, original):
         self.root = root
         self.path = path
-        self.original = self.seen = self.completed = original
+        self.original = self.seen = original
+        self._certified = original
+        self._available = True
+
+    @property
+    def completed(self):
+        return self._certified if self._available else None
+
+    def accept_repair(self, change):
+        if self.completed is not None and change["before"] == self.completed:
+            if Path(change["path"]) == Path(self.path):
+                self._certified = self.seen = change["after"]
 
     def observe(self, output):
         try:
             data = source_bytes(self.root, self.path)
         except (OSError, ValueError, UnsupportedCore):
-            self.completed = None
+            # A temporary move hides the checkpoint. Keep the provenance of
+            # the last readable bytes, including a previously failed write.
+            self._available = False
             return None
+        self._available = True
         digest = sha256(data)
         # A read can neither invalidate a good edit nor certify a partial write.
         if digest != self.seen:
             self.seen = digest
             code = output.get("returncode")
-            interrupted = (
+            failed = (
                 output.get("exception_info")
                 or output.get("timed_out")
                 or output.get("output_limit_exceeded")
                 or type(code) is not int
-                or code < 0
+                or code != 0
             )
-            self.completed = None if interrupted else digest
+            self._certified = None if failed else digest
         return data if self.completed and digest != self.original else None
 
     def matches(self, data):
@@ -113,8 +127,7 @@ class FileDelivery:
 
     def accept_repair(self, change):
         """Advance only via a controller-owned edit of the completed revision."""
-        if change["before"] == self.edits.completed and Path(change["path"]) == Path(self.path):
-            self.edits.completed = self.edits.seen = change["after"]
+        self.edits.accept_repair(change)
 
     def _select(self, data):
         """Compare two fixed overlays on the original tree before spending the final."""

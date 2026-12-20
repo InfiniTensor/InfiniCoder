@@ -23,6 +23,21 @@ def _literal(node):
     raise ValueError("not a JSON literal")
 
 
+def _argument(node, slot, case):
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "iter"
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.List)
+        and "iterator" not in case
+    ):
+        case["iterator"] = slot
+        node = node.args[0]
+    return _literal(node)
+
+
 def _example(node, entry, parameters, signature=None):
     if not isinstance(node, ast.Assert):
         return None
@@ -36,32 +51,22 @@ def _example(node, entry, parameters, signature=None):
     call = expr.left
     if not isinstance(call, ast.Call) or ast.unparse(call.func) != entry:
         return None
-    names, minimum = parameters
     try:
-        args = []
-        case = dict(args=args, expect=_literal(expr.comparators[0]))
-        if signature is not None:
-            kwargs = {kw.arg: _literal(kw.value) for kw in call.keywords}
-            if None in kwargs or len(kwargs) != len(call.keywords):
-                return None
-            signature.bind(*call.args, **kwargs)
-            if kwargs:
-                case["kwargs"] = kwargs
-        elif call.keywords or not minimum <= len(call.args) <= len(names):
+        case = dict(expect=_literal(expr.comparators[0]))
+        case["args"] = [_argument(arg, i, case) for i, arg in enumerate(call.args)]
+        kwargs = {kw.arg: _argument(kw.value, kw.arg, case) for kw in call.keywords}
+        if None in kwargs or len(kwargs) != len(call.keywords):
             return None
-        for i, arg in enumerate(call.args):
-            if (
-                isinstance(arg, ast.Call)
-                and isinstance(arg.func, ast.Name)
-                and arg.func.id == "iter"
-                and len(arg.args) == 1
-                and not arg.keywords
-                and isinstance(arg.args[0], ast.List)
-                and "iterator" not in case
-            ):
-                case["iterator"] = i
-                arg = arg.args[0]
-            args.append(_literal(arg))
+        # Only an explicit preservation contract restricts the public examples
+        # to calls supported by the original function.
+        if signature is not None:
+            signature.bind(*call.args, **kwargs)
+        elif parameters is not None:
+            names, minimum = parameters
+            if kwargs or not minimum <= len(call.args) <= len(names):
+                return None
+        if kwargs:
+            case["kwargs"] = kwargs
         if len(json.dumps(case, allow_nan=False)) <= 1024:
             return case
     except (ValueError, TypeError, OverflowError):

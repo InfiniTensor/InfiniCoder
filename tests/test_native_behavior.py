@@ -53,6 +53,32 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events[-1]["reason"], "mismatch")
         self.assertEqual(self.source.read_bytes(), before)
 
+    def test_named_forwarder_is_checked_at_the_public_entry(self):
+        self.api.write_text("from totals import size as inner\ndef size(xs): return inner(xs)\n")
+        before = self.api.read_bytes()
+        review = self.review("Allowed scope: size in layout.py.\nassert layout.size([1]) == 1")
+        self.assertEqual(review.target.path, "layout.py")
+        self.assertEqual(len(review.cases), 1)
+        with self.isolated(review) as (review, env):
+            env.execute({"command": "sed -i 's/return inner(xs)/return -1/' layout.py"})
+        self.assertEqual(review.events[-1]["reason"], "mismatch")
+        self.assertEqual(self.api.read_bytes(), before)
+
+    def test_file_scope_allows_an_explicit_extension_and_keeps_both_examples(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        review = self.review(
+            "Only edit totals.py. Add optional keyword scale.\n"
+            "assert totals.size([1, 2]) == 2\nassert totals.size([1, 2], scale=3) == 6"
+        )
+        self.assertEqual(len(review.cases), 2)
+        self.source.write_text("def size(values, *, scale=1): return len(values) * scale\n")
+        self.assertIsNone(review.observe(2, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "matched")
+        self.source.write_text("def size(values): return len(values)\n")
+        self.assertIn("scale", review.observe(4, submitting=True))
+
     def test_wrapper_defaults_and_keyword_names_define_the_public_contract(self):
         self.api.write_text("from totals import size as inner\ndef size(items=1): return inner(items)\n")
         review = self.review(
@@ -95,6 +121,37 @@ class BehaviorReviewTests(unittest.TestCase):
         self.source.write_text("def size(values): return 0\n")
         review = self.review("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
         self.assertIn("failed twice", review.observe(2, submitting=True))
+
+    def test_keyword_iterator_and_other_inputs_are_checked_independently(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text("def size(*, values, options): return 0\n")
+        review = self.review(
+            "Fix layout.size. Preserve interfaces. No input mutation.\n"
+            "assert layout.size(values=iter([1,2]), options=[]) == 3"
+        )
+        self.assertEqual(review.cases[0]["iterator"], "values")
+        self.source.write_text(
+            "def size(*, values, options): options.append(1); return sum(values)\n"
+        )
+        self.assertIn("mutated", review.observe(2, submitting=True))
+        self.source.write_text("def size(*, values, options): return sum(values)\n")
+        self.assertIsNone(review.observe(4, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "matched")
+
+    def test_nested_mapping_reordering_is_an_input_mutation(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        review = self.review(
+            "Fix layout.size. Preserve interfaces. Do not mutate inputs.\n"
+            "assert layout.size([{'a': 1, 'b': 2}]) == 2"
+        )
+        self.source.write_text(
+            "def size(values):\n    d = values[0]\n    d['a'] = d.pop('a')\n    return len(d)\n"
+        )
+        self.assertIn("mutated", review.observe(2, submitting=True))
 
     def test_probe_uses_native_iterator_and_keyword_binding(self):
         from namespace_support import require_namespace
@@ -279,6 +336,18 @@ class BehaviorReviewTests(unittest.TestCase):
             self.assertIn("len(values)", (review.root / "totals.py").read_text())
             with self.assertRaises(Submitted):
                 env.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
+        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_failed_subprocess_cannot_publish_a_passing_repair(self):
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env):
+            result = env.execute({
+                "command": "echo 'def size(values): return 1' > totals.py; "
+                "python -c 'raise ValueError()'"
+            })
+            self.assertEqual(result["returncode"], 1)
+            env.execute({"command": "cat totals.py"})
         self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
         self.assertEqual(self.source.read_bytes(), before)
 

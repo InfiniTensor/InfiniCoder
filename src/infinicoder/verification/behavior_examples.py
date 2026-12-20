@@ -8,17 +8,29 @@ from infinicoder.execution.workspace_tools import run_process
 
 # Static runner. All proposed values travel as JSON data in a separate argv slot.
 _RUN = """
-import copy, importlib, json, operator, sys
+import importlib, json, operator, sys
+
+def snapshot(value):
+    if type(value) is dict:
+        return (dict, tuple((snapshot(k), snapshot(v)) for k, v in value.items()))
+    if type(value) is list:
+        return (list, tuple(map(snapshot, value)))
+    return (type(value), value)
 
 fn = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
 for case in json.loads(sys.argv[3]):
     args = case['args']
     kwargs = case.get('kwargs', {})
-    before = copy.deepcopy((args, kwargs))
+    expected = case['metrics']
+    if 'mutated' in expected:
+        # Retain the input objects independently of iterator consumption.
+        inputs = [*args, *kwargs.values()]
+        before = snapshot(inputs)
     if 'iterator' in case:
         i = case['iterator']
-        args[i] = iter(args[i])
-        initial = operator.length_hint(args[i])
+        container = kwargs if isinstance(i, str) else args
+        stream = container[i] = iter(container[i])
+        initial = operator.length_hint(stream)
     try:
         value = fn(*args, **kwargs)
     except MemoryError:
@@ -28,16 +40,15 @@ for case in json.loads(sys.argv[3]):
         matched = False
     else:
         row = {}
-        expected = case['metrics']
         for metric in expected:
             if metric == 'expect':
                 row[metric] = value
             elif metric == 'length':
                 row[metric] = len(value) if hasattr(value, '__len__') else sum(1 for _ in value)
             elif metric == 'reads':
-                row[metric] = initial - operator.length_hint(args[case['iterator']])
+                row[metric] = initial - operator.length_hint(stream)
             elif metric == 'mutated':
-                row[metric] = before != (args, kwargs)
+                row[metric] = before != snapshot(inputs)
             elif metric == 'aliases_input':
                 row[metric] = any(value is a for a in (*args, *kwargs.values()))
         # Compare before JSON can coerce tuples to lists or change mapping keys.
