@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 from infinicoder.runtime.agent_execution import UnsupportedCore, NativeTaskBinding, FinalAcceptance
@@ -198,35 +199,79 @@ class CpuExecution(NativeSandboxExecution):
             self.checked = Path(request.workspace).resolve()
 
 
-def _refreshed_wal_index(original, checked, name):
-    """SQLite may rebuild WAL-index metadata during read-only access.
+def _sqlite_database(path):
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        return stream.read(16) == b"SQLite format 3\0"
 
-    https://www.sqlite.org/walformat.html describes the 136-byte header.
-    Database pages, WAL frames and the index payload must stay identical.
+
+def _index_contents(path):
+    """Compare the committed view without SQLite's change counter, checksums or locks.
+
+    See https://www.sqlite.org/walformat.html for the two WAL-index headers.
     """
+    with path.open("rb") as stream:
+        header = stream.read(48)
+        if (
+            len(header) != 48 or header[:4] != (3007000).to_bytes(4, sys.byteorder)
+            or header[12] != 1 or stream.read(48) != header
+            or path.stat().st_size % 32768
+        ):
+            raise ValueError("invalid SQLite shared index")
+        digest = hashlib.sha256(header[12:40])
+        stream.seek(136)
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+        return digest.digest()
+
+
+def _matches_wal_index(original, checked, name, execution, deadline):
+    """Rebuild derived state from the frozen database and WAL, never on the host."""
     db = Path(original) / name[:-4]
-    wal = Path(str(db) + "-wal")
-    before, after = Path(original) / name, Path(checked) / name
-    if any(p.is_symlink() or not p.is_file() for p in (db, wal, before, after)):
+    wal = Path(original) / (name[:-4] + "-wal")
+    index = Path(checked) / name
+    if not _sqlite_database(db) or any(
+        p.is_symlink() or not p.is_file() for p in (wal, Path(original) / name, index)
+    ):
         return False
-    if before.stat().st_size != after.stat().st_size or before.stat().st_size < 32768:
-        return False
-    with db.open("rb") as data, wal.open("rb") as log:
-        if data.read(16) != b"SQLite format 3\0" or log.read(4) not in (b"7\x7f\x06\x82", b"7\x7f\x06\x83"):
+    with wal.open("rb") as log:
+        if log.read(4) not in (b"", b"7\x7f\x06\x82", b"7\x7f\x06\x83"):
             return False
-    with before.open("rb") as a, after.open("rb") as b:
-        old, new = a.read(136), b.read(136)
-        if old[:4] != (3007000).to_bytes(4, sys.byteorder) or new[:4] != old[:4]:
+    observed = _index_contents(index)
+    if observed == _index_contents(Path(original) / name):
+        return True
+    # A rollback or checkpoint can leave an obsolete index. Only in this
+    # case pay for a fresh SQLite recovery, independent of candidate code.
+    with TemporaryDirectory(dir=Path(checked).parent, prefix="wal-") as tmp:
+        root = Path(tmp)
+        shutil.copyfile(db, root / "input")
+        shutil.copyfile(wal, root / "input-wal")
+        command = [
+            "python", "-I", "-S", "-B", "-c",
+            "import sqlite3; db=sqlite3.connect('file:input?mode=ro',uri=True);"
+            "db.execute('pragma schema_version').fetchone(); db.close()",
+        ]
+        result = run_process(
+            execution.builder(root, command), root,
+            timeout=max(0, deadline - time.monotonic()), max_output=1024,
+        )
+        rebuilt = root / "input-shm"
+        if result.exit_code or result.timed_out or not rebuilt.is_file():
             return False
-        if new[:48] != new[48:96] or new[12:40] != old[12:40]:
-            return False
-        while block := a.read(1024 * 1024):
-            if b.read(len(block)) != block:
+        return _index_contents(rebuilt) == observed
+
+
+def _unchanged_inputs(inputs, outputs, original, checked, execution, deadline):
+    # A reader can keep a newly committed transaction entirely in a sidecar
+    # until after the main database has been hashed. Empty logs are harmless.
+    for name in outputs.keys() - inputs.keys():
+        base, _, kind = name.rpartition("-")
+        if kind in ("wal", "journal") and base in inputs and _sqlite_database(Path(original) / base):
+            log = Path(checked) / name
+            if log.is_symlink() or not log.is_file() or log.stat().st_size:
                 return False
-    return True
-
-
-def _unchanged_inputs(inputs, outputs, original, checked):
+    indexes = []
     for name, value in inputs.items():
         if outputs.get(name) == value:
             continue
@@ -234,10 +279,11 @@ def _unchanged_inputs(inputs, outputs, original, checked):
             name.endswith("-shm") and name in outputs
             and name[:-4] in inputs and name[:-4] + "-wal" in inputs
             and outputs[name].partition(":")[0] == value.partition(":")[0]
-            and _refreshed_wal_index(original, checked, name)
         ):
             return False
-    return True
+        indexes.append(name)
+    # Rebuild only after all durable inputs have been accounted for.
+    return all(_matches_wal_index(original, checked, name, execution, deadline) for name in indexes)
 
 
 class ScriptAcceptance:
@@ -324,7 +370,10 @@ class ScriptAcceptance:
         missing = [p for p in request.spec.required_artifacts if not (deliverable / p).is_file()]
         outputs = {} if inputs is not None else None
         after = revision(deadline=deadline, manifest=outputs)
-        if inputs is not None and not _unchanged_inputs(inputs, outputs, request.workspace, snapshot.dir):
+        if inputs is not None and not _unchanged_inputs(
+            inputs, outputs, request.workspace, snapshot.dir, self.execution,
+            min(deadline or float("inf"), started + self.timeout),
+        ):
             acceptable = False
             reason = "independent check modified or removed a staged input"
         passed = (
