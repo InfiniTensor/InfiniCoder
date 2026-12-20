@@ -311,7 +311,7 @@ class BehaviorReviewTests(unittest.TestCase):
         overfit = reply("echo 'def size(values): return 1' > totals.py")
         for mode, proposal in (
             ("baseline", repair), ("reject", overfit), ("regenerate", overfit),
-            ("forwarder", overfit), ("wal", repair), ("accept", repair)
+            ("forwarder", overfit), ("shadow", overfit), ("wal", repair), ("accept", repair)
         ):
             setup = "open('build.log', 'w').close()\n"
             if mode in ("wal", "accept"):
@@ -322,6 +322,8 @@ class BehaviorReviewTests(unittest.TestCase):
                 )
                 if mode == "wal":
                     setup += "sqlite3.connect('rates.db').executescript('update rates set n=3;')\n"
+            if mode == "shadow":
+                setup += "import os\nos.mkdir('layout')\nopen('layout/__init__.py','w').write('size=len')\n"
             if mode in ("regenerate", "forwarder"):
                 path = "layout.py" if mode == "forwarder" else "totals.py"
                 setup += f"with open('{path}', 'w') as f: f.write('def size(x): return len(x)')\n"
@@ -626,12 +628,14 @@ class BehaviorReviewTests(unittest.TestCase):
     def test_stateful_examples_require_complete_setup_and_stable_bindings(self):
         literal = self.review("Only edit totals.py. Count customers' items.\nassert totals.size(r'abc') == 3")
         self.assertEqual(literal.cases[0]["args"], ["abc"])
-        self.assertFalse(literal.omissions)
+        self.assertIn("unverified_instruction", literal.omissions)
         assertion = "assert totals.size([]) == 1"
         for body in (
             f"totals.reset(\n    1\n)\n{assertion}",
             f"Don't change tests. First call `totals.size([1])`.\n{assertion}",
             f"First call `bootstrap.seed()`.\n{assertion}",
+            f"First set `totals.offset = 1`.\n{assertion}",
+            f"Fix totals.size, but do not modify totals.py.\n{assertion}",
             f"{assertion}\ntotals.reset()\n{assertion}",
             f"for _ in range(2):\n    {assertion}\n{assertion}",
         ):

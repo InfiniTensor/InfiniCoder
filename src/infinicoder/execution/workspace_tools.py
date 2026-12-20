@@ -348,7 +348,7 @@ class Workspace:
             raise ValueError("Edit too large")
         return self._atomic_replace(p, encoded, expected_hash, actual, deadline=deadline)
 
-    def replace_source(self, path, expected_hash, data, *, deadline=None):
+    def replace_source(self, path, expected_hash, data, *, deadline=None, expected_revision=None):
         """Publish verified source bytes, retaining the caller's version guard."""
         p = self.path(path, write=True)
         if not p.is_file() or p.stat().st_nlink != 1 or len(data) > 1_000_000:
@@ -356,9 +356,11 @@ class Workspace:
         actual = sha256(p.read_bytes())
         if actual != expected_hash:
             raise ValueError("Concurrent edit conflict")
-        return self._atomic_replace(p, data, expected_hash, actual, deadline=deadline)
+        return self._atomic_replace(
+            p, data, expected_hash, actual, deadline=deadline, expected_revision=expected_revision
+        )
 
-    def _atomic_replace(self, p, encoded, expected_hash, actual, *, deadline=None):
+    def _atomic_replace(self, p, encoded, expected_hash, actual, *, deadline=None, expected_revision=None):
         if self.validate_python:
             from infinicoder.analysis.syntax_edits import preflight
 
@@ -370,6 +372,11 @@ class Workspace:
                 f.write(encoded)
                 f.flush()
                 os.fsync(f.fileno())
+            # Recheck the complete tree after staging, excluding only this private file.
+            if expected_revision is not None:
+                staged = Path(temp).relative_to(self.root).as_posix()
+                if self.revision((staged,), deadline=deadline, modes=True) != expected_revision:
+                    raise ValueError("workspace changed during publication")
             # Detect ordinary concurrent edits before replace; use OS isolation for hostile races.
             if (sha256(p.read_bytes()) if p.exists() else None) != expected_hash:
                 raise ValueError("Concurrent edit conflict")
@@ -384,11 +391,17 @@ class Workspace:
                 os.unlink(temp)
         return {"path": str(p.relative_to(self.root)), "before": actual, "after": sha256(encoded)}
 
-    def input_revision(self, *, deadline=None, snapshot=False, manifest=None):
+    def input_revision(self, *, deadline=None, snapshot=False, manifest=None, include_generated=False):
         """Bind delivery to the filesystem inputs, including directory and permission changes."""
-        return self.revision(deadline=deadline, snapshot=snapshot, manifest=manifest, modes=True)
+        return self.revision(
+            deadline=deadline, snapshot=snapshot, manifest=manifest, modes=True,
+            include_generated=include_generated,
+        )
 
-    def revision(self, excluded_paths=(), *, deadline=None, snapshot=False, manifest=None, modes=False):
+    def revision(
+        self, excluded_paths=(), *, deadline=None, snapshot=False, manifest=None,
+        modes=False, include_generated=False,
+    ):
         """Hash the live tree or its projection under Snapshot's copy rules."""
         if snapshot:
             from infinicoder.verification.verification import SNAPSHOT_IGNORE, snapshot_link
@@ -401,7 +414,7 @@ class Workspace:
                 raise TimeoutError("workspace revision deadline exceeded")
 
         check_time()
-        ignored = {".git", ".infinicoder", "__pycache__", ".pytest_cache"}
+        ignored = set() if include_generated else {".git", ".infinicoder", "__pycache__", ".pytest_cache"}
         excluded = tuple(p.rstrip("/") for p in excluded_paths)
         hashes = []
 
@@ -445,7 +458,7 @@ class Workspace:
                 rel = path.relative_to(self.root).as_posix()
                 if (
                     (not modes and name.startswith(".ic-edit-"))
-                    or path.suffix == ".pyc"
+                    or (not include_generated and path.suffix == ".pyc")
                     or any(rel == p or rel.startswith(p + "/") for p in excluded)
                 ):
                     continue

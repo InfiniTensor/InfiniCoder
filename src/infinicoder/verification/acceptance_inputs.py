@@ -79,14 +79,22 @@ def _matches_wal_index(original, checked, name, execution, deadline):
 
 def unchanged_inputs(inputs, outputs, original, checked, execution, deadline):
     """Check the frozen manifest first. Only derived indexes may need replay."""
-    # A reader can keep a newly committed transaction entirely in a sidecar
-    # until after the main database has been hashed. Empty logs are harmless.
+    # A new package, configuration or data file can change a check without
+    # changing any existing input. Keep build output outside the import tree.
     for name in outputs.keys() - inputs.keys():
+        output = Path(checked) / name
+        if output.is_symlink() or not output.is_file() or output.stat().st_nlink != 1:
+            return False
+        if output.suffix == ".log":
+            continue
         base, _, kind = name.rpartition("-")
-        if kind in ("wal", "journal") and base in inputs and _sqlite_database(Path(original) / base):
-            log = Path(checked) / name
-            if log.is_symlink() or not log.is_file() or log.stat().st_size:
+        if base not in inputs or not _sqlite_database(Path(original) / base):
+            return False
+        if kind == "shm":
+            if _index_contents(output) is None:
                 return False
+        elif kind not in ("wal", "journal") or output.stat().st_size:
+            return False
     indexes = []
     for name, value in inputs.items():
         if outputs.get(name) == value:

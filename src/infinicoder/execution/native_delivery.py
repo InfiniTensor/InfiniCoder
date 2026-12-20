@@ -196,9 +196,12 @@ class PendingEdit:
         # Release the checkout before committing. No cleanup failure may turn a
         # successful replacement into a reported rejection.
         deadline = min(deadline, deadline_at())
-        check_origin()
         if final.passed and sha256(self.data) != self.before:
-            origin.replace_source(self.path, self.before, self.data, deadline=deadline)
+            origin.replace_source(
+                self.path, self.before, self.data, deadline=deadline, expected_revision=self.revision
+            )
+        else:
+            check_origin()
         return final
 
     def _check_overlay(self, request, origin, directory, deadline):

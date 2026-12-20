@@ -260,7 +260,7 @@ class ScriptAcceptance:
         argv = self.execution.builder(snapshot.dir, command)
         if pending_path is not None:
             # This is the actual test tree, one copy beyond the staged overlay.
-            # Keep the deliverable immutable while allowing unrelated build output.
+            # Bind the tested source read-only and audit the entire resulting tree.
             if before != pending_revision or pending_path not in inputs:
                 raise ValueError("final checkout differs from the pending revision")
             target = tree.path(pending_path)
@@ -282,13 +282,13 @@ class ScriptAcceptance:
         deliverable = Path(request.workspace) if pending_path is not None else snapshot.dir
         missing = [p for p in request.spec.required_artifacts if not (deliverable / p).is_file()]
         outputs = {} if inputs is not None else None
-        after = revision(deadline=deadline, manifest=outputs)
+        after = revision(deadline=deadline, manifest=outputs, include_generated=inputs is not None)
         if inputs is not None and not unchanged_inputs(
             inputs, outputs, request.workspace, snapshot.dir, self.execution,
             min(deadline or float("inf"), started + self.timeout),
         ):
             acceptable = False
-            reason = "independent check modified or removed a staged input"
+            reason = "independent check changed a staged input or introduced undeclared output"
         passed = (
             result.exit_code == 0
             and not result.timed_out
