@@ -429,10 +429,11 @@ class BehaviorReviewTests(unittest.TestCase):
                 timeout=0.5,
             )
             self.assertEqual(result["returncode"], 124)
-            self.assertIn("len(values)", (review.root / "totals.py").read_text())
+            self.assertEqual((review.root / "totals.py").read_bytes(), before)
             with self.assertRaises(Submitted):
                 env.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
-        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+        self.assertIsNone(review.pending)
+        self.assertEqual(review.events[-1]["reason"], "unchanged")
         self.assertEqual(self.source.read_bytes(), before)
 
     def test_only_completed_generations_can_supply_a_repair(self):
@@ -444,17 +445,19 @@ class BehaviorReviewTests(unittest.TestCase):
             checkpoint = review.trial.checkpoint
             producer = """python -c "print('def size(values): return 1'); exit(7)" """
             for command in (
-                "echo 'def size(values): return 0+1' > totals.py; python -c 'raise ValueError()'",
                 producer + "| cat > totals.py; true",
                 producer + "> totals.tmp",
+                producer + "> /tmp/task-scratch/staged",
             ):
                 self.assertNotEqual(run(command), 0)
-                self.assertEqual(run("cat totals.py"), 0)
-                self.assertIsNone(checkpoint.completed)
-            self.assertEqual(run("mv totals.tmp totals.py"), 0)
-            self.assertIsNone(checkpoint.completed)
+                self.assertEqual(run("test ! -e totals.tmp; test ! -e /tmp/task-scratch/staged"), 0)
+                self.assertEqual((review.root / "totals.py").read_bytes(), before)
+                self.assertTrue(checkpoint.matches(before))
             self.assertEqual(run("echo 'def size(values): return 1' > totals.py"), 0)
-            self.assertIsNotNone(checkpoint.completed)
+            complete = (review.root / "totals.py").read_bytes()
+            self.assertNotEqual(run("echo broken > totals.py; false"), 0)
+            self.assertEqual((review.root / "totals.py").read_bytes(), complete)
+            self.assertTrue(checkpoint.matches(complete))
         self.assertIsNotNone(review.pending)
         self.assertEqual(self.source.read_bytes(), before)
 
@@ -486,7 +489,8 @@ class BehaviorReviewTests(unittest.TestCase):
             result = env.execute({"command": "echo 'def size(values): return 1' > totals.py; yes"})
             self.assertEqual(result["returncode"], 125)
             self.assertTrue(result["output_limit_exceeded"])
-        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+        self.assertIsNone(review.pending)
+        self.assertEqual(review.events[-1]["reason"], "unchanged")
         self.assertEqual(self.source.read_bytes(), before)
 
     def test_near_miss_cannot_be_published(self):

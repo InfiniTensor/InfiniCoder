@@ -1,13 +1,13 @@
 """Separate exploratory writes from one explicitly declared source deliverable."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 import time
 
 from infinicoder.execution.workspace_tools import Workspace, sha256
-from infinicoder.execution.write_evidence import file_identity, record_outputs, watch_failed_files
 from infinicoder.runtime.agent_execution import (
     FinalAcceptance,
     UnsupportedCore,
@@ -30,61 +30,62 @@ def source_bytes(root, path):
 
 
 class EditCheckpoint:
-    """Certify a successful write, not every file with the same content."""
+    """Commit successful actions on a private draft. Failed actions leave no files behind."""
 
     def __init__(self, root, path, original):
-        self.root = root
+        self.root = Path(root)
         self.path = path
-        self.original = self.seen = original
-        self._identity = file_identity((Path(root) / path).stat())
-        self._certified = original
+        self.original = self.seen = self._certified = original
         self._available = True
-        self._failed_outputs = {}
-        self._read_failures = set()
-        self._rewritten = set()
-
-    def record_failed_outputs(self, scratch, started_ns, deadline):
-        """A later mv/cp is not proof that a failed generator finished.
-
-        Inspect recent ordinary files only, after the sandbox has stopped.
-        If the scan cannot finish, retain the last certified edit but don't
-        authorize new bytes of unknown provenance.
-        """
-        if self._failed_outputs is None:
-            return
-        try:
-            record_outputs(self._failed_outputs, (self.root, scratch), started_ns, deadline)
-        except (OSError, ValueError):
-            self._failed_outputs = None
-
-    @property
-    def provenance_complete(self):
-        return self._failed_outputs is not None
+        self.managed = False
 
     @property
     def completed(self):
         return self._certified if self._available else None
 
     @contextmanager
-    def watch_retry(self):
-        """Observe reads and actual rewrites of failed files during one Linux action.
+    def action(self, scratch, deadline):
+        """Snapshot both writable mounts before launch, outside the sandbox.
 
-        File events follow renames. A timestamp change alone is not a write,
-        and copying then removing the input must not erase the read evidence.
+        Only private checkout roots are admitted. A rollback error aborts this
+        run with publication disabled, even when the target still looks valid.
         """
-        self._read_failures.clear()
-        self._rewritten.clear()
-        if not self._failed_outputs:
-            yield
-            return
-        with watch_failed_files(self._failed_outputs) as evidence:
-            yield
-        self._read_failures, self._rewritten = evidence
+        self.managed = True
 
-    def _can_certify(self, identity, digest):
-        if not self.provenance_complete or digest in self._read_failures:
-            return False
-        return (identity, digest) not in self._failed_outputs.values()
+        def copy(source, destination):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("action snapshot deadline exceeded")
+            return shutil.copy2(source, destination)
+
+        with ExitStack() as stack:
+            backups = []
+            for root in (self.root, Path(scratch)):
+                temp = stack.enter_context(TemporaryDirectory(dir=root.parent, prefix=".action-"))
+                backup = Path(temp) / "before"
+                shutil.copytree(root, backup, symlinks=True, copy_function=copy)
+                backups.append((root, backup))
+            result = {}
+            commit = False
+            try:
+                yield result
+                commit = self._success(result)
+            finally:
+                if not commit:
+                    available, self._available = self._available, False
+                    for root, backup in backups:
+                        root.rename(backup.parent / "discard")
+                        backup.rename(root)
+                    self._available = available
+                else:
+                    self.observe(result)
+
+    @staticmethod
+    def _success(output):
+        code = output.get("returncode")
+        return (
+            type(code) is int and code == 0 and not output.get("exception_info")
+            and not output.get("timed_out") and not output.get("output_limit_exceeded")
+        )
 
     def accept_repair(self, change):
         if (
@@ -96,36 +97,17 @@ class EditCheckpoint:
                 self._certified = None
 
     def observe(self, output):
+        """Record a controller edit or an adapter result without a managed transaction."""
         try:
             data = source_bytes(self.root, self.path)
-            identity = file_identity((Path(self.root) / self.path).stat())
         except (OSError, ValueError, UnsupportedCore):
-            # A temporary move hides the checkpoint. Keep the provenance of
-            # the last readable bytes, including a previously failed write.
             self._available = False
-            return None
+            return
         self._available = True
         digest = sha256(data)
-        code = output.get("returncode")
-        success = (
-            type(code) is int and code == 0 and not output.get("exception_info")
-            and not output.get("timed_out") and not output.get("output_limit_exceeded")
-        )
-        if success and self._rewritten and self.provenance_complete:
-            self._failed_outputs = {
-                path: item for path, item in self._failed_outputs.items()
-                if item[0] not in self._rewritten or item[1] in self._read_failures
-            }
-        # A read can neither invalidate a good edit nor certify a partial write.
-        if digest != self.seen or identity != self._identity or identity in self._rewritten:
+        if digest != self.seen:
             self.seen = digest
-            self._identity = identity
-            failed = not success or not self._can_certify(identity, digest)
-            self._certified = None if failed else digest
-            if failed and self.provenance_complete:
-                self._failed_outputs[Path(self.root) / self.path] = (identity, digest)
-        self._rewritten.clear()
-        return data if self.completed and digest != self.original else None
+            self._certified = digest if self._success(output) else None
 
     def matches(self, data):
         return self.completed == sha256(data)
@@ -237,9 +219,10 @@ class FileDelivery:
         return None
 
     def observe(self, action, output):
-        data = self.edits.observe(output)
+        if not self.edits.managed:
+            self.edits.observe(output)
         if self.recovery is not None and self.recovery.failure is None:
-            self._pre_recovery = data
+            self._pre_recovery = source_bytes(self.draft.workspace, self.path) if self.checkpoint else None
 
     def accept_repair(self, change):
         """Advance only via a controller-owned edit of the completed revision."""

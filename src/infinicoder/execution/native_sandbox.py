@@ -443,33 +443,29 @@ class NativeSandboxExecution:
                     )
                 try:
                     # Launch only the validated sandbox argv, without a host shell.
-                    started_ns = time.time_ns()
-                    with checkpoint.watch_retry() if guarded else nullcontext():
+                    transaction = checkpoint.action(active_scratch, deadline) if guarded else nullcontext({})
+                    with transaction as result:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("command deadline exhausted during preparation")
                         process = run_process(
                             self.command_argv(argv),
                             cwd=str(workspace),
-                            timeout=limit,
+                            timeout=min(limit, remaining),
                             env=inner.config.env,
                             max_output=64 * 1024 * 1024,
                         )
-                    result = dict(
-                        output=process.output,
-                        returncode=process.exit_code,
-                        exception_info="command deadline exceeded" if process.timed_out else "",
-                    )
-                    if process.output_limit_exceeded:
-                        result.update(output_limit_exceeded=True, exception_info="output limit exceeded")
-                        record["output_limit_exceeded"] = True
+                        result.update(
+                            output=process.output,
+                            returncode=process.exit_code,
+                            exception_info="command deadline exceeded" if process.timed_out else "",
+                        )
+                        if process.output_limit_exceeded:
+                            result.update(output_limit_exceeded=True, exception_info="output limit exceeded")
+                            record["output_limit_exceeded"] = True
                     if guarded and (process.exit_code != 0 or result["exception_info"]):
-                        checkpoint.record_failed_outputs(active_scratch, started_ns, deadline)
-                        if not checkpoint.provenance_complete:
-                            record["failed_output_scan"] = "incomplete"
-                            result["output"] += (
-                                "\nCannot certify further edits because the failed output scan "
-                                "could not finish. The last unchanged checkpoint remains eligible."
-                            )
-                    if inner.repair_checkpoint is not None:
-                        inner.repair_checkpoint.observe(result)
+                        record["rolled_back"] = True
+                        result["output"] += "\nFailed action rolled back, including task scratch files."
                     record.update(
                         returncode=result.get("returncode"),
                         exception_info=result.get("exception_info"),
