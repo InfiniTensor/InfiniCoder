@@ -1,8 +1,9 @@
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -111,6 +112,8 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(len(review.cases), 1)
         for path in ("layout.py", "./layout.py", "`layout.py`"):
             self.assertIsNone(self.review(task.format(path)))
+        for restriction in ("- Only edit layout.py.", "Do not modify `totals.py`."):
+            self.assertIsNone(self.review(f"Fix layout.size. Preserve interfaces.\n{restriction}"))
         explicit = self.review("Only edit totals.py.\nassert layout.size([1]) == 1")
         self.assertEqual(explicit.cases, review.cases)
 
@@ -252,8 +255,9 @@ class BehaviorReviewTests(unittest.TestCase):
         self.api.write_text(prefix + "def count(values): return 0\n")
         target = self.review("Fix layout.size. Preserve interfaces.").target
         self.assertEqual(target.implementation, "layout.count")
-        self.api.write_text(prefix + "def count(values): return len(values)\n")
-        self.assertEqual(target.changed_forwarders(self.root), [])
+        for body in (" return len(values)", "\n    # count\n    return len(values)  # public"):
+            self.api.write_text(prefix + "def count(values):" + body + "\n")
+            self.assertEqual(target.changed_forwarders(self.root), [])
         self.api.write_text("def size(values): return 1\ndef count(values): return 0\n")
         self.assertEqual(target.changed_forwarders(self.root), ["layout.py"])
 
@@ -298,12 +302,24 @@ class BehaviorReviewTests(unittest.TestCase):
         final = self.root.parent / "final.py"
         check = "import layout\nassert layout.size([3, 4]) == 2\nprint('1 passed')\n"
         task = TaskSpec("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
+        # Hold a reader open so a committed update stays in a new WAL.
+        database = self.root / "rates.db"
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript("pragma journal_mode=wal; create table rates(n); insert into rates values(2);")
         overfit = reply("echo 'def size(values): return 1' > totals.py")
         for mode, proposal in (
             ("baseline", repair), ("reject", overfit), ("regenerate", overfit),
-            ("forwarder", overfit), ("accept", repair)
+            ("forwarder", overfit), ("wal", repair), ("accept", repair)
         ):
             setup = "open('build.log', 'w').close()\n"
+            if mode in ("wal", "accept"):
+                setup += (
+                    "import sqlite3\n"
+                    "r = sqlite3.connect('file:rates.db?mode=ro', uri=True)\n"
+                    "assert r.execute('select n from rates').fetchone() == (2,)\n"
+                )
+                if mode == "wal":
+                    setup += "sqlite3.connect('rates.db').executescript('update rates set n=3;')\n"
             if mode in ("regenerate", "forwarder"):
                 path = "layout.py" if mode == "forwarder" else "totals.py"
                 setup += f"with open('{path}', 'w') as f: f.write('def size(x): return len(x)')\n"
@@ -468,6 +484,7 @@ class BehaviorReviewTests(unittest.TestCase):
         with self.isolated() as (review, env):
             for command in (
                 "env bash -c 'echo partial > totals.py; false; true'",
+                r"find . -name totals.py -exec false {} \; > totals.py",
                 "cat <(echo 'def size(values): return 1'; exit 7) > totals.py",
                 'out=totals.py; printf %s "$(false)" > "${out}"',
                 "cat > totals.py <<EOF\n$(false)\nEOF",
@@ -475,6 +492,8 @@ class BehaviorReviewTests(unittest.TestCase):
                 result = env.execute({"command": command})
                 self.assertNotEqual(result["returncode"], 0)
                 self.assertEqual((review.root / "totals.py").read_bytes(), self.source.read_bytes())
+            for command in ("echo text > source", "env LC_ALL=C timeout 5 cp source copy"):
+                self.assertEqual(env.execute({"command": command})["returncode"], 0)
             result = env.execute({"command": (
                 "out=totals.py; cat > \"${out}\" <<'PY'\n"
                 "def size(values): return len(values)  # $(literal)\nPY\necho $((2+1))"
@@ -598,9 +617,13 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(len(review.cases), 1)
 
     def test_stateful_examples_require_complete_setup_and_stable_bindings(self):
+        literal = self.review("Only edit totals.py. Count customers' items.\nassert totals.size(r'abc') == 3")
+        self.assertEqual(literal.cases[0]["args"], ["abc"])
+        self.assertFalse(literal.omissions)
         assertion = "assert totals.size([]) == 1"
         for body in (
             f"totals.reset(\n    1\n)\n{assertion}",
+            f"Don't change tests. First call `totals.size([1])`.\n{assertion}",
             f"{assertion}\ntotals.reset()\n{assertion}",
             f"for _ in range(2):\n    {assertion}\n{assertion}",
         ):
