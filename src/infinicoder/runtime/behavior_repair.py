@@ -48,12 +48,14 @@ class RepairTrial(ExitStack):
         remaining = self.review.request.transport_adapter.remaining_physical_calls()
         return remaining <= self.floor or self.agent.n_calls >= self.stop_at
 
-    def begin(self, evidence, digest):
+    def begin(self, evidence, digest, failed_case):
         if self.draft is not None:
             return not self.exhausted()
         review = self.review
         target = review.target
-        if not target.scope and not review.cases:
+        if review.omissions or not 0 <= failed_case < len(review.cases):
+            return False
+        if "expect" not in review.cases[failed_case]:
             return False
         if target.path in review.protected:
             return False
@@ -71,7 +73,7 @@ class RepairTrial(ExitStack):
         draft = _checkout(self.original.root, self.folder / "source", deadline)
         revision = self.original.revision(deadline=deadline)
         if (
-            (review.cases and revision != evidence)
+            revision != evidence
             or Workspace(draft).revision(deadline=deadline) != revision
             or sha256(source_bytes(draft, target.path)) != digest
             or target.changed_forwarders(draft)
@@ -103,7 +105,10 @@ class RepairTrial(ExitStack):
         self.revision = revision
         self.digest = digest
         review.events.append(
-            dict(status="repair_isolated", revision=revision, before=digest, call_limit=limit)
+            dict(
+                status="repair_isolated", revision=revision, before=digest,
+                call_limit=limit, failed_case=failed_case,
+            )
         )
         return True
 
@@ -140,21 +145,18 @@ class RepairTrial(ExitStack):
             body, rest = _function_scope(data, target.chain[-1][1])
             if body == target.scope[0] or rest != target.scope[1]:
                 return dict(status="repair_discarded", reason="scope")
-        if review.cases:
-            if target.changed_forwarders(clean):
-                return dict(status="repair_discarded", reason="forwarder_changed")
-            for _ in range(2):
-                result = check_endpoint(
-                    review.request.execution_adapter, clean, target.entry, review.cases, deadline
-                )
-                if result["status"] != "matched":
-                    return dict(status="repair_discarded", reason=result["status"])
-            if target.signature_changed(clean):
-                return dict(status="repair_discarded", reason="signature")
+        if target.changed_forwarders(clean):
+            return dict(status="repair_discarded", reason="forwarder_changed")
+        for _ in range(2):
+            result = check_endpoint(
+                review.request.execution_adapter, clean, target.entry, review.cases, deadline
+            )
+            if result["status"] != "matched":
+                return dict(status="repair_discarded", reason=result["status"])
+        if target.signature_changed(clean):
+            return dict(status="repair_discarded", reason="signature")
         if self.original.revision(deadline=deadline) != self.revision:
             return dict(status="repair_discarded", reason="source_changed")
         edit = self.original.replace_source(target.path, self.digest, data, deadline=deadline)
-        check = "scope" if target.scope else "examples"
-        if target.scope and review.cases:
-            check = "scope_and_examples"
+        check = "scope_and_examples" if target.scope else "examples"
         return dict(status="repair_published", check=check, **edit)

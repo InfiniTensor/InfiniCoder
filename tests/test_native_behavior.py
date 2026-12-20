@@ -36,6 +36,73 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIsNone(self.review("Keep interfaces of layout.size and totals.size."))
         self.assertIsNone(self.review("Preserve public interfaces."))
 
+    def test_signature_policy_respects_sentence_boundaries(self):
+        for separator in (" ", "\n", "  "):
+            task = (
+                "Only edit totals.py. Do not modify tests." + separator
+                + "Extend the public API.\nassert totals.size([1], scale=3) == 3"
+            )
+            review = self.review(task)
+            self.assertFalse(review.target.preserve_signature)
+            self.assertEqual(review.cases[0]["kwargs"], {"scale": 3})
+        review = self.review(
+            "Fix layout.size. Preserve the public signature.\nassert layout.size([1]) == 1"
+        )
+        self.source.write_text("def size(data): return len(data)\n")
+        self.assertTrue(review.target.signature_changed(self.root))
+
+    def test_negation_does_not_create_a_fresh_list_requirement(self):
+        for wording in (
+            "Do not return a new list.", "Never return a new list.", "Return a new list if requested."
+        ):
+            review = self.review(
+                "Only edit totals.py. Sort in place. " + wording + "\nassert totals.size([2,1]) == [1,2]"
+            )
+            self.assertNotIn("aliases_input", review.cases[0])
+
+    def test_inferred_failure_cannot_open_a_repair_or_defer_submission(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text("def size(values): return values[0]['child']\n")
+        review = self.review(
+            "Only edit totals.py. Return a new list.\nassert totals.size([{'child': [1]}]) == [1]"
+        )
+        with review.protect(SimpleNamespace()):
+            self.assertIsNone(review.observe(2, submitting=True, include_advice=False))
+            self.assertIsNone(review.trial.draft)
+        self.assertEqual(review.events[-1]["status"], "advisory")
+        mismatch = next(e for e in review.events if e["status"] == "mismatch")
+        self.assertTrue(mismatch["actual"]["aliases_input"])
+        self.assertFalse(mismatch["assertion_failed"])
+
+    def test_partial_public_examples_only_produce_advice(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        task = "Only edit totals.py.\nassert totals.size([1]) == 1\n"
+        for extra, reason in (
+            ("assert totals.size(make_items()) == 4", "unsupported_assertion"),
+            ("\n".join(f"assert totals.size([{n}]) == 1" for n in range(2, 6)), "case_limit"),
+        ):
+            review = self.review(task + extra)
+            self.assertIn(reason, review.omissions)
+            with review.protect(SimpleNamespace()):
+                self.assertIsNone(review.observe(2, submitting=True, include_advice=False))
+                self.assertIsNone(review.trial.draft)
+            self.assertEqual(review.events[-1]["status"], "advisory")
+
+    def test_stream_inference_requires_the_original_signature_to_be_preserved(self):
+        self.source.write_text("def size(items, limit): return []\n")
+        task = (
+            "Only edit totals.py. Takes a single-pass iterator of integers and returns "
+            "the first min(len(items), limit) items. limit must be a nonnegative integer.\n"
+            "assert totals.size(iter([1]), limit=1) == [1]"
+        )
+        review = self.review(task)
+        self.assertEqual(len(review.cases), 1)
+        self.assertEqual(review.cases[0]["kwargs"], {"limit": 1})
+
     def test_explicit_file_must_allow_the_resolved_implementation(self):
         task = "Fix layout.size. Preserve interfaces. Only edit {}.\nassert layout.size([1]) == 1"
         review = self.review(task.format("totals.py"))
@@ -63,6 +130,16 @@ class BehaviorReviewTests(unittest.TestCase):
             env.execute({"command": "sed -i 's/return inner(xs)/return -1/' layout.py"})
         self.assertEqual(review.events[-1]["reason"], "mismatch")
         self.assertEqual(self.api.read_bytes(), before)
+
+    def test_scoped_standard_library_forwarder_keeps_public_assertions(self):
+        self.source.write_text("import math\ndef size(x): return math.floor(x)\n")
+        review = self.review("Allowed scope: size in totals.py.\nassert totals.size(1.5) == 2")
+        self.assertEqual(review.target.entry, "totals.size")
+        before = self.source.read_bytes()
+        with self.isolated(review) as (review, env):
+            env.execute({"command": "sed -i 's/math.floor(x)/0/' totals.py"})
+        self.assertEqual(review.events[-1]["reason"], "mismatch")
+        self.assertEqual(self.source.read_bytes(), before)
 
     def test_file_scope_allows_an_explicit_extension_and_keeps_both_examples(self):
         from namespace_support import require_namespace
@@ -351,6 +428,16 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
         self.assertEqual(self.source.read_bytes(), before)
 
+    def test_failed_pipeline_producer_invalidates_the_repair(self):
+        before = self.source.read_bytes()
+        with self.isolated() as (review, env):
+            result = env.execute({
+                "command": "(echo 'def size(values): return 1'; exit 7) | cat > totals.py; true"
+            })
+            self.assertEqual(result["returncode"], 7)
+        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+        self.assertEqual(self.source.read_bytes(), before)
+
     def test_spool_limit_aborts_an_otherwise_passing_repair(self):
         from functools import partial
         from infinicoder.execution.workspace_tools import run_process
@@ -506,6 +593,20 @@ class BehaviorReviewTests(unittest.TestCase):
         self.source.write_text("def size(values): return sorted(values)\n")
         self.assertIsNone(review.observe(4, submitting=True))
         self.assertEqual(review.events[-2]["status"], "matched")
+
+    def test_multiple_iterators_are_independent_in_a_single_call(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text("def size(a, b): return next(a) + next(b)\n")
+        review = self.review(
+            "Only edit totals.py.\nassert totals.size(iter([2]), b=iter([3])) == 5"
+        )
+        self.assertEqual(len(review.cases), 1)
+        self.assertIsNone(review.observe(2, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "matched")
+        self.source.write_text("def size(a, b): return next(a)\n")
+        self.assertIn("failed twice", review.observe(4, submitting=True))
 
     def test_explicit_iterator_is_not_folded_into_a_list_example(self):
         review = self.review(

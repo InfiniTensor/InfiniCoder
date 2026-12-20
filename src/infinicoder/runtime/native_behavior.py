@@ -112,15 +112,12 @@ def locate_target(review, task):
             entries.extend(re.findall(r"(?m)^\s*assert\s+(\w+(?:\.\w+)+)\s*\(", task))
         matches = []
         for entry in list(dict.fromkeys(entries))[:12]:
-            chain = forwarding_chain(entry, read)
+            boundary = scoped.chain[-1][:2] if scoped else None
+            chain = forwarding_chain(entry, read, stop_at=boundary)
             if not chain:
                 continue
-            if scoped:
-                # A named wrapper can itself be the writable function. Keep
-                # its public entry, but never redirect the edit to its callee.
-                if scoped.chain[-1] not in chain:
-                    continue
-                chain = chain[: chain.index(scoped.chain[-1]) + 1]
+            if scoped and scoped.chain[-1] != chain[-1]:
+                continue
             path = chain[-1][0]
             if review.sources and path not in review.sources:
                 continue
@@ -166,6 +163,7 @@ class BehaviorReview:
                 bound.cases, bound.origins, bound.hashes = public_examples(
                     request.spec.task, target.entry, None, read,
                     signature=target.signature if target.preserve_signature else None,
+                    omissions=bound.omissions,
                 )
                 required_keywords = any(
                     p.kind == Parameter.KEYWORD_ONLY and p.default is Parameter.empty
@@ -173,7 +171,7 @@ class BehaviorReview:
                 )
                 add_invariants(
                     request.spec.task, target.parameters, bound.cases, bound.origins,
-                    allow_stream=not required_keywords,
+                    allow_stream=target.preserve_signature and not required_keywords,
                 )
             except (OSError, ValueError, SyntaxError, RecursionError, OverflowError) as exc:
                 bound.events.append(dict(status="unsupported", error=type(exc).__name__))
@@ -184,6 +182,7 @@ class BehaviorReview:
                         cases=bound.cases,
                         sources=bound.origins,
                         hashes=bound.hashes,
+                        omissions=sorted(bound.omissions),
                     )
                 )
         bound.protected = set(review.protected)
@@ -197,6 +196,7 @@ class BehaviorReview:
         self.cases = []
         self.origins = []
         self.hashes = {}
+        self.omissions = set()
         self.protected = set()
         self.last = None
         self.repairs = 0
@@ -223,7 +223,7 @@ class BehaviorReview:
 
     def _check(self, revision):
         if not self.cases or self.checks >= 3:
-            return None
+            return None, None
         self.checks += 1
         deadline = min(self.deadline - 2, time.monotonic() + 6)
 
@@ -239,13 +239,13 @@ class BehaviorReview:
         result = probe()
         if result["status"] != "mismatch":
             self.events.append(dict(revision=revision, **result))
-            return None
+            return None, None
         if (
             probe() != result
             or Workspace(self.root).revision(deadline=deadline) != revision
         ):
             self.events.append(dict(revision=revision, status="unconfirmed"))
-            return None
+            return None, None
         index = next(i for i, c in enumerate(self.cases) if c is result["case"])
         origin = self.origins[index]
         self.events.append(dict(revision=revision, source=origin, **result))
@@ -254,21 +254,25 @@ class BehaviorReview:
         hint = ""
         if "iterator" in result["case"]:
             hint = " The iterable is single-pass. Check for a second traversal or an early read."
-        return (
+        message = (
             f"Public example from {origin['source']}:{origin['line']} failed twice "
             f"at {self.target.entry}: {case}. Observed {actual}.{hint}"
         )
+        # Neither a partial suite nor an inferred metric can authorize a write.
+        if self.omissions or result.get("assertion_failed") is not True:
+            return message, None
+        return message, index
 
-    def observe(self, call, *, submitting=False):
+    def observe(self, call, *, submitting=False, include_advice=True):
         if not submitting or len(self.events) >= 16 or self.deadline - time.monotonic() < 10:
             return None
         try:
-            return self._observe(call)
+            return self._observe(call, include_advice)
         except (ValueError, OSError, SyntaxError, RecursionError, OverflowError) as exc:
             self.events.append(dict(status="unavailable", call=call, error=type(exc).__name__))
             return None
 
-    def _observe(self, call):
+    def _observe(self, call, include_advice):
         target = self.target
         root = self.root
         raw = source_bytes(root, target.path)
@@ -293,6 +297,7 @@ class BehaviorReview:
             changed = body != target.scope[0]
             outside = rest != target.scope[1]
         reason = None
+        failed_case = None
         if outside:
             reason = "Changes outside the allowed function body or to its signature."
         elif self.protected.intersection(wrappers):
@@ -307,7 +312,7 @@ class BehaviorReview:
         elif target.signature_changed(root):
             reason = "Restore the public signature, including keyword names and defaults."
         elif self.cases:
-            reason = self._check(revision)
+            reason, failed_case = self._check(revision)
         self.events.append(
             dict(
                 status="inspected",
@@ -320,7 +325,13 @@ class BehaviorReview:
         )
         if not reason or self.repairs >= 2 or reason in self.warned:
             return None
-        if self.trial is not None and not self.trial.begin(revision, digest):
+        if failed_case is None:
+            self.warned.add(reason)
+            self.events.append(dict(status="advisory", call=call, revision=revision, reason=reason))
+            # Inspection callers can display advice. A live submission must
+            # not be deferred on the strength of a heuristic alone.
+            return reason if include_advice else None
+        if self.trial is not None and not self.trial.begin(revision, digest, failed_case):
             return None
         self.warned.add(reason)
         self.repairs += 1

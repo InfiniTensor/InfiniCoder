@@ -318,7 +318,7 @@ def _forward_target(source, path, qualname):
     )
 
 
-def forwarding_chain(name, read_source):
+def forwarding_chain(name, read_source, *, stop_at=None):
     """Trace a simple dotted entry against current, caller-readable Python files.
 
     This small on-demand view deliberately ignores alternate import roots and
@@ -341,6 +341,11 @@ def forwarding_chain(name, read_source):
             function = _stable_function(tree, symbol)
             if function and function.decorator_list:
                 return ()
+            if function and stop_at == (path, symbol):
+                # The scoped function is the edit boundary even if it calls
+                # a dependency whose source is outside the project.
+                chain.append((path, symbol, hashlib.sha256(raw).hexdigest()))
+                return tuple(chain)
             hop = (
                 _forward_target(source, path, symbol)
                 if function

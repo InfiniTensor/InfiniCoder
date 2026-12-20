@@ -277,7 +277,7 @@ class NativeAgent:
     def _behavior_feedback(self, **trigger):
         if self.n_calls >= self.config.step_limit - 1:
             return None
-        return self.behavior.observe(self.n_calls, **trigger)
+        return self.behavior.observe(self.n_calls, include_advice=False, **trigger)
 
     def serialize(self, *extra_dicts) -> dict:
         """Serialize agent state to a json-compatible nested dictionary for saving."""

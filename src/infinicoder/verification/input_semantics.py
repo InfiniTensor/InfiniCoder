@@ -52,8 +52,10 @@ def add_invariants(task, parameters, cases, origins, *, allow_stream=True):
                 re.I,
             ):
                 case["mutated"] = False
-            if re.search(r"\breturns? a new list\b", task, re.I) and isinstance(
-                case["expect"], list
+            if isinstance(case["expect"], list) and re.search(
+                r"(?:^|[.;!?\n])\s*(?:(?:the function|it) )?(?:must )?returns? a new list"
+                r"(?=[ \t]*(?:[.;!?\n]|$))",
+                task, re.I,
             ):
                 case["aliases_input"] = False
     if not allow_stream:

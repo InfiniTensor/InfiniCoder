@@ -31,9 +31,14 @@ def _argument(node, slot, case):
         and len(node.args) == 1
         and not node.keywords
         and isinstance(node.args[0], ast.List)
-        and "iterator" not in case
     ):
-        case["iterator"] = slot
+        previous = case.get("iterator")
+        if previous is None:
+            case["iterator"] = slot
+        elif isinstance(previous, list):
+            previous.append(slot)
+        else:
+            case["iterator"] = [previous, slot]
         node = node.args[0]
     return _literal(node)
 
@@ -74,9 +79,8 @@ def _example(node, entry, parameters, signature=None):
     return None
 
 
-def _public_tests(source, entry):
+def _public_tests(tree, entry):
     """Only flat tests importing the exact entry and containing literal assertions."""
-    tree = ast.parse(source)
     module, _, symbol = entry.rpartition(".")
     imports = []
     for node in tree.body:
@@ -108,14 +112,17 @@ def _public_tests(source, entry):
                 yield node, imports[0]
 
 
-def public_examples(task, entry, parameters, read, *, signature=None):
+def public_examples(task, entry, parameters, read, *, signature=None, omissions=None):
     """Use explicit task assertions and tests designated by a public tests line."""
     seen = {}
     origins = {}
+    if omissions is None:
+        omissions = set()
 
     def add(node, name, source, line):
         case = _example(node, name, parameters, signature)
         if case is None:
+            omissions.add("unsupported_assertion")
             return
         # Input iteration order is observable, even for nested dictionaries.
         key = json.dumps([case["args"], case.get("kwargs"), case.get("iterator")])
@@ -133,16 +140,29 @@ def public_examples(task, entry, parameters, read, *, signature=None):
             statements = ast.parse(text).body
             if len(statements) == 1:
                 add(statements[0], entry, "task", number)
+            else:
+                omissions.add("compound_assertion")
         path = re.fullmatch(r"Public tests?:\s*(tests/(?:\w+/)*test_\w+\.py)", text)
         if path and path[1] not in paths:
             paths.append(path[1])
     hashes = {}
+    if len(paths) > 2:
+        omissions.add("file_limit")
     for path in paths[:2]:
         raw = read(path)
         if len(raw) > 32768:
+            omissions.add("file_size")
             continue
         hashes[path] = sha256(raw)
-        for node, name in _public_tests(raw, entry):
+        tree = ast.parse(raw)
+        examples = list(_public_tests(tree, entry))
+        if not examples or len(examples) != sum(
+            isinstance(node, ast.Assert) for node in ast.walk(tree)
+        ):
+            omissions.add("partial_test_file")
+        for node, name in examples:
             add(node, name, path, node.lineno)
+    if len(seen) > 4:
+        omissions.add("case_limit")
     keys = list(seen)[:4]
     return [seen[k] for k in keys], [origins[k] for k in keys], hashes

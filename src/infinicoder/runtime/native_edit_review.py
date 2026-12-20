@@ -38,9 +38,13 @@ _PROTECTED = re.compile(
     re.IGNORECASE,
 )
 _PRESERVE = re.compile(
-    r"\b(?:keep|preserve|do not (?:modify|change))\b[^\n!?]{0,160}"
-    r"\b(?:interfaces?|wrappers?|adapters?|facades?|public api)\b|"
-    r"(?:保持|保留|不得修改|不要修改).{0,60}(?:接口|转发层|入口)",
+    r"(?:^|[.!?;。！？；\n])\s*(?:please[ \t]+)?"
+    r"(?:(?:keep|preserve|do not (?:modify|change|alter))[ \t]+"
+    r"(?:(?:the|existing|original|public|function|method)[ \t]+)*"
+    r"(?:signatures?|interfaces?|wrappers?|adapters?|facades?|api)\b"
+    r"(?:[ \t]+(?:unchanged|intact))?"
+    r"|(?:保持|保留|不得修改|不要修改)(?:原有|已有|公开|公共|函数|方法)*(?:接口|转发层|入口|签名))"
+    r"(?=[ \t]*(?:[.!?;。！？；\n]|$))",
     re.IGNORECASE,
 )
 

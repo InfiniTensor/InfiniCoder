@@ -128,6 +128,7 @@ class NativeSandboxExecution:
             candidate_branch = None
             behavior_plan_evidence = None
             repair_checkpoint = None
+            guarded_delivery = False
 
             @contextmanager
             def bind_repair(inner, draft, checkpoint):
@@ -336,7 +337,11 @@ class NativeSandboxExecution:
                     )
                 if cwd not in ("", str(workspace)):
                     raise UnsupportedCore("native sandbox cwd is the bound candidate workspace")
-                command = ["/bin/bash", "-c", action.get("command", "")]
+                # A later successful command must not hide an unhandled
+                # producer failure when a write can become a checkpoint.
+                guarded = inner.guarded_delivery or inner.repair_checkpoint is not None
+                options = ["-e", "-o", "pipefail"] if guarded else []
+                command = ["/bin/bash", *options, "-c", action.get("command", "")]
                 argv = list(builder(workspace, command))
                 if len(argv) <= len(command) or argv[-len(command) :] != command:
                     raise UnsupportedCore("sandbox builder must append the exact command argv")
@@ -406,6 +411,7 @@ class NativeSandboxExecution:
                 started = time.monotonic()
                 record = dict(
                     command_sha256=hashlib.sha256(command[-1].encode()).hexdigest(),
+                    guarded_write=guarded,
                     command_limit=NativeSandboxExecution.command_limit,
                     effective_timeout=limit,
                     remaining_at_start=remaining,

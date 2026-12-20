@@ -17,6 +17,15 @@ def snapshot(value):
         return (list, tuple(map(snapshot, value)))
     return (type(value), value)
 
+def input_lists(value):
+    if type(value) is list:
+        yield value
+        for item in value:
+            yield from input_lists(item)
+    elif type(value) is dict:
+        for item in value.values():
+            yield from input_lists(item)
+
 fn = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
 for case in json.loads(sys.argv[3]):
     args = case['args']
@@ -26,10 +35,15 @@ for case in json.loads(sys.argv[3]):
         # Retain the input objects independently of iterator consumption.
         inputs = [*args, *kwargs.values()]
         before = snapshot(inputs)
-    if 'iterator' in case:
-        i = case['iterator']
+    if 'aliases_input' in expected:
+        # Hold references even if the call removes a nested list from its parent.
+        originals = [item for arg in (*args, *kwargs.values()) for item in input_lists(arg)]
+    slots = case.get('iterator', [])
+    for i in slots if isinstance(slots, list) else [slots]:
         container = kwargs if isinstance(i, str) else args
-        stream = container[i] = iter(container[i])
+        container[i] = iter(container[i])
+    if 'reads' in expected:
+        stream = args[slots]
         initial = operator.length_hint(stream)
     try:
         value = fn(*args, **kwargs)
@@ -37,6 +51,7 @@ for case in json.loads(sys.argv[3]):
         raise
     except Exception as exc:
         row = {'raises': type(exc).__name__}
+        assertion_failed = 'expect' in expected
         matched = False
     else:
         row = {}
@@ -50,9 +65,11 @@ for case in json.loads(sys.argv[3]):
             elif metric == 'mutated':
                 row[metric] = before != snapshot(inputs)
             elif metric == 'aliases_input':
-                row[metric] = any(value is a for a in (*args, *kwargs.values()))
+                row[metric] = any(value is a for a in originals)
         # Compare before JSON can coerce tuples to lists or change mapping keys.
-        matched = all(bool(row[key] == wanted) for key, wanted in expected.items())
+        failures = [key for key, wanted in expected.items() if not bool(row[key] == wanted)]
+        assertion_failed = 'expect' in failures
+        matched = not failures
     actual = {} if matched else row
     try:
         text = json.dumps(actual, allow_nan=False)
@@ -60,7 +77,7 @@ for case in json.loads(sys.argv[3]):
             raise ValueError
     except (ValueError, TypeError, OverflowError):
         actual = {k: repr(v)[:160] for k, v in row.items()}
-    print(json.dumps({'matched': matched, 'actual': actual}))
+    print(json.dumps(dict(matched=matched, actual=actual, assertion_failed=assertion_failed)))
 """
 
 
@@ -92,10 +109,17 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
     lines = result.output.splitlines()
     if result.timed_out or result.exit_code or len(lines) != len(cases):
         return {"status": "unavailable", "endpoint": endpoint}
+    mismatch = None
     for case, line in zip(cases, lines):
         row = json.loads(line)
         if not isinstance(row, dict) or type(row.get("matched")) is not bool:
             return dict(status="unavailable", endpoint=endpoint)
-        if not row["matched"]:
-            return dict(status="mismatch", endpoint=endpoint, case=case, actual=row.get("actual"))
-    return dict(status="matched", endpoint=endpoint)
+        if row["matched"]:
+            continue
+        failed = "expect" in case and row.get("assertion_failed") is True
+        if mismatch is None or (failed and not mismatch["assertion_failed"]):
+            mismatch = dict(
+                status="mismatch", endpoint=endpoint, case=case, actual=row.get("actual"),
+                assertion_failed=failed,
+            )
+    return mismatch or dict(status="matched", endpoint=endpoint)
