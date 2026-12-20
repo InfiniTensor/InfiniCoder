@@ -33,7 +33,7 @@ _COMPOUND = frozenset(
 _SHELLS = frozenset(("sh", "bash", "dash", "zsh", "ksh", "fish"))
 _VALUE = re.compile(r"\$\{[A-Za-z_]\w*\}|\$\(\([0-9 \t+*/%<>&|^~!-]+\)\)")
 _HERE = re.compile(
-    r"""<<[ \t]*(['"]?)([A-Za-z_]\w*)\1[ \t]*(?:>>?[ \t]*[\w./-]+[ \t]*)?\n"""
+    r"""<<[ \t]*(['"]?)([A-Za-z_]\w*)\1[ \t]*([^\n]*)\n"""
 )
 
 
@@ -41,6 +41,14 @@ def _literal_document_end(command, start):
     """Skip only a complete, non-executable here-document, never later commands."""
     header = _HERE.match(command, start)
     if not header:
+        return None
+    # Check the whole trailing pipeline/redirection as command syntax,
+    # never as part of the literal body.
+    tail = header[3]
+    if tail and (
+        not tail.startswith(("|", ">")) or "<<" in tail
+        or not checked_shell_command("cat " + tail)
+    ):
         return None
     end = re.compile(r"^" + re.escape(header[2]) + r"$", re.M).search(command, header.end())
     if not end:
@@ -186,7 +194,8 @@ def _classify(command, *, guarded):
     for value, position, first in words:
         if guarded and first and value in ("!", "set", "shopt", "exec"):
             return result("unknown", "unverified_exit_status", position, value)
-        if value.rsplit("/", 1)[-1] in _SHELLS or value in ("eval", "source"):
+        executor = value.rsplit("/", 1)[-1]
+        if (first or not guarded) and (executor in _SHELLS or value in ("eval", "source")):
             return result("unknown", "unsupported_shell_executor_word", position, value)
         if first and (value in _COMPOUND or value in (".", "trap")):
             return result("unknown", "unsupported_compound_command", position, value)

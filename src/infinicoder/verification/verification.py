@@ -124,6 +124,41 @@ def public_report_status(code, report):
     return "unknown"
 
 
+def public_cases(code, report):
+    """Pin both test identity and oracle across the complete search."""
+    if public_report_status(code, report) == "unknown" or report.get("skipped"):
+        raise ValueError("invalid public result")
+    cases = {}
+    failures = set()
+    for count, key, label in (
+        ("passed", "passed_cases", "case_id"),
+        ("failed", "witnesses", "case"),
+    ):
+        rows = report.get(key, [])
+        if (
+            not isinstance(rows, list)
+            or type(report.get(count)) is not int
+            or report[count] != len(rows)
+        ):
+            raise ValueError("incomplete public cases")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("invalid public case")
+            name = row.get(label)
+            if not isinstance(name, str) or not name.strip() or len(name) > 128 or name in cases:
+                raise ValueError("missing or duplicate case identity")
+            cases[name] = json.dumps(
+                [row["input"], row["expected"]], sort_keys=True, allow_nan=False
+            )
+            actual = json.dumps(row["actual"], sort_keys=True, allow_nan=False)
+            expected = json.dumps(row["expected"], sort_keys=True, allow_nan=False)
+            if (actual == expected) != (count == "passed"):
+                raise ValueError("case outcome contradicts its observation")
+            if count == "failed":
+                failures.add(name)
+    return cases, failures
+
+
 def outcome_acceptable(summary):
     """Reject zero-test, all-skipped and collection-error results."""
     if summary.get("zero_tests") or summary.get("collection_error"):

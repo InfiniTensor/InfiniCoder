@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +11,7 @@ from typing import Callable
 from infinicoder.analysis.source_analogies import MAX_ALTERNATIVES, alternatives, recovery_options
 from infinicoder.execution.workspace_tools import ProcessCancelled, Workspace
 from infinicoder.runtime.agent_execution import UnsupportedCore, validate_observation_path
-from infinicoder.verification.verification import public_report_status
+from infinicoder.verification.verification import public_cases as _cases
 
 
 class _StaleWorkspace(Exception):
@@ -33,41 +32,6 @@ def validate_repair_inputs(workspace, paths):
     if len(paths) != 1:
         raise UnsupportedCore("source analogies require exactly one implementation path")
     _target(workspace, paths[0])
-
-
-def _cases(code, report):
-    """Pin both test identity and oracle across the complete search."""
-    if public_report_status(code, report) == "unknown" or report.get("skipped"):
-        raise ValueError("invalid public result")
-    cases = {}
-    failures = set()
-    for count, key, label in (
-        ("passed", "passed_cases", "case_id"),
-        ("failed", "witnesses", "case"),
-    ):
-        rows = report.get(key, [])
-        if (
-            not isinstance(rows, list)
-            or type(report.get(count)) is not int
-            or report[count] != len(rows)
-        ):
-            raise ValueError("incomplete public cases")
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError("invalid public case")
-            name = row.get(label)
-            if not isinstance(name, str) or not name.strip() or len(name) > 128 or name in cases:
-                raise ValueError("missing or duplicate case identity")
-            cases[name] = json.dumps(
-                [row["input"], row["expected"]], sort_keys=True, allow_nan=False
-            )
-            actual = json.dumps(row["actual"], sort_keys=True, allow_nan=False)
-            expected = json.dumps(row["expected"], sort_keys=True, allow_nan=False)
-            if (actual == expected) != (count == "passed"):
-                raise ValueError("case outcome contradicts its observation")
-            if count == "failed":
-                failures.add(name)
-    return cases, failures
 
 
 @dataclass(frozen=True)

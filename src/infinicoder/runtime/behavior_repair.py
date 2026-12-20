@@ -72,11 +72,11 @@ class RepairTrial(ExitStack):
         folder = self.enter_context(TemporaryDirectory(dir=state, prefix="repair-"))
         self.folder = Path(folder)
         draft = _checkout(self.original.root, self.folder / "source", deadline)
-        revision = self.original.revision(deadline=deadline)
-        self.checkout_revision = self.original.revision(deadline=deadline, snapshot=True)
+        revision = self.original.input_revision(deadline=deadline)
+        self.checkout_revision = self.original.input_revision(deadline=deadline, snapshot=True)
         if (
             revision != evidence
-            or Workspace(draft).revision(deadline=deadline) != self.checkout_revision
+            or Workspace(draft).input_revision(deadline=deadline) != self.checkout_revision
             or sha256(source_bytes(draft, target.path)) != digest
             or target.changed_forwarders(draft)
             or time.monotonic() >= deadline
@@ -132,12 +132,12 @@ class RepairTrial(ExitStack):
             return dict(status="repair_discarded", reason="unchanged")
         if not self.checkpoint.matches(data):
             return dict(status="repair_discarded", reason="incomplete_edit")
-        if self.original.revision(deadline=deadline) != self.revision:
+        if self.original.input_revision(deadline=deadline) != self.revision:
             return dict(status="repair_discarded", reason="source_changed")
         # Never validate against edited tests, altered imports or draft-only helpers.
         clean = _checkout(self.original.root, self.folder / "verify", deadline)
         overlay = Workspace(clean, [target.path], preserve_mode=True)
-        if overlay.revision(deadline=deadline) != self.checkout_revision:
+        if overlay.input_revision(deadline=deadline) != self.checkout_revision:
             return dict(status="repair_discarded", reason="stale_checkout")
         overlay.replace_source(target.path, self.digest, data, deadline=deadline)
         compile(data, target.path, "exec", dont_inherit=True)
@@ -155,7 +155,7 @@ class RepairTrial(ExitStack):
                 return dict(status="repair_discarded", reason=result["status"])
         if target.signature_changed(clean):
             return dict(status="repair_discarded", reason="signature")
-        if self.original.revision(deadline=deadline) != self.revision:
+        if self.original.input_revision(deadline=deadline) != self.revision:
             return dict(status="repair_discarded", reason="source_changed")
         review.pending = PendingEdit(target.path, self.revision, self.digest, data)
         check = "scope_and_examples" if target.scope else "examples"

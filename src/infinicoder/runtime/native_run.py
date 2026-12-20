@@ -454,6 +454,7 @@ class NativeRunCore:
                             search = repair.run(request, deadline, original=original_source)
                             if publication is not None and search["status"] == "delivered":
                                 publication.accept_repair(search["change"])
+                                search["status"] = "staged"
         except CoreDeadline as exc:
             if coding:
                 recovery = "coding_deadline"
@@ -517,6 +518,9 @@ class NativeRunCore:
                     final = request.acceptance_adapter.verify(request)
                 elif (coding_complete and error is None) or recovery:
                     final, receipt = publication.verify(recovery=recovery)
+                    if search and search["status"] == "staged":
+                        published = receipt["published"] and receipt["candidate"] == search["change"]["after"]
+                        search["status"] = "delivered" if published else "not_selected"
                     result = dict(result, delivery=receipt)
                 else:
                     raise ValueError("isolated run interrupted before delivery")

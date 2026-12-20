@@ -14,7 +14,7 @@ from infinicoder.runtime.agent_execution import (
     validate_native_request,
     validate_observation_path,
 )
-from infinicoder.verification.verification import Snapshot, public_report_status
+from infinicoder.verification.verification import Snapshot, public_cases, public_report_status
 
 
 def source_bytes(root, path):
@@ -128,7 +128,7 @@ class PendingEdit:
 
         def check_origin():
             if (
-                origin.revision(deadline=deadline) != self.revision
+                origin.input_revision(deadline=deadline) != self.revision
                 or sha256(source_bytes(request.workspace, self.path)) != self.before
             ):
                 raise ValueError("workspace changed during isolated execution")
@@ -149,12 +149,12 @@ class PendingEdit:
 
         clean = Snapshot(request.workspace, directory)
         target = Workspace(clean.dir, [self.path], preserve_mode=True)
-        if target.revision(deadline=deadline) != origin.revision(deadline=deadline, snapshot=True):
+        if target.input_revision(deadline=deadline) != origin.input_revision(deadline=deadline, snapshot=True):
             raise ValueError("workspace changed during checkout")
         changed = sha256(self.data) != self.before
         if changed:
             target.replace_source(self.path, self.before, self.data, deadline=deadline)
-        revision = target.revision(deadline=deadline)
+        revision = target.input_revision(deadline=deadline)
         checker = request.acceptance_adapter
         kwargs = {"deadline": deadline} if isinstance(checker, ScriptAcceptance) else {}
         if getattr(type(checker), "verify", None) is ScriptAcceptance.verify:
@@ -164,7 +164,7 @@ class PendingEdit:
         if not isinstance(final, FinalAcceptance) or type(final.passed) is not bool:
             raise TypeError("independent final verdict required")
         if (
-            target.revision(deadline=deadline) != revision
+            target.input_revision(deadline=deadline) != revision
             or source_bytes(clean.dir, self.path) != self.data
         ):
             raise ValueError("delivery changed during verification")
@@ -186,7 +186,7 @@ class FileDelivery:
         self.path = request.delivery_path
         self.origin = Workspace(request.workspace, [self.path], preserve_mode=True)
         self.before = source_bytes(request.workspace, self.path)
-        self.revision = self.origin.revision(deadline=deadline)
+        self.revision = self.origin.input_revision(deadline=deadline)
         work = Snapshot(request.workspace, self.directory / "draft").dir
         if source_bytes(work, self.path) != self.before:
             raise ValueError("source changed during checkout")
@@ -257,6 +257,7 @@ class FileDelivery:
             record["reason"] = "no_comparison_budget"
             return data, record
         coverage = set()
+        identities = []
         try:
             for source, expected in ((data, "failed"), (prior, "passed")):
                 cutoff = min(self.coding_deadline, time.monotonic() + remaining / 2)
@@ -267,14 +268,19 @@ class FileDelivery:
                 record["checks"].append(dict(source=sha256(source), status=result))
                 if result != expected:
                     return data, record
+                detailed = "witnesses" in report or "passed_cases" in report
+                identities.append(public_cases(code, report)[0] if detailed else None)
                 coverage.add(
                     (report.get("passed", 0) + report.get("failed", 0), report.get("skipped", 0))
                 )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, KeyError, TypeError) as error:
             record["reason"] = type(error).__name__
             return data, record
         if len(coverage) != 1:
             record["reason"] = "different_test_counts"
+            return data, record
+        if identities[0] != identities[1]:
+            record["reason"] = "different_test_cases"
             return data, record
         self._check_origin()
         record["selected"] = "before"
@@ -282,7 +288,7 @@ class FileDelivery:
 
     def _check_origin(self):
         if (
-            self.origin.revision(deadline=self.deadline) != self.revision
+            self.origin.input_revision(deadline=self.deadline) != self.revision
             or source_bytes(self.request.workspace, self.path) != self.before
         ):
             raise ValueError("workspace changed during isolated execution")

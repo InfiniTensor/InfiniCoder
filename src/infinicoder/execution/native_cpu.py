@@ -198,6 +198,34 @@ class CpuExecution(NativeSandboxExecution):
             self.checked = Path(request.workspace).resolve()
 
 
+def _unchanged_inputs(inputs, outputs, original):
+    """Allow build outputs and SQLite WAL-index refreshes, never database or WAL edits."""
+    for name, value in inputs.items():
+        if outputs.get(name) == value:
+            continue
+        # SQLite rebuilds its shared index even for mode=ro on a copied WAL
+        # database. Recognize the set from the untouched input, not just a suffix.
+        if not name.endswith("-shm") or name not in outputs:
+            return False
+        db = name[:-4]
+        if db not in inputs or db + "-wal" not in inputs:
+            return False
+        if outputs[name].partition(":")[0] != value.partition(":")[0]:
+            return False
+        for relative, headers in (
+            (db, (b"SQLite format 3\0",)),
+            (db + "-wal", (b"7\x7f\x06\x82", b"7\x7f\x06\x83")),
+            (name, ((3007000).to_bytes(4, sys.byteorder),)),
+        ):
+            path = Path(original) / relative
+            if not path.is_file() or path.is_symlink():
+                return False
+            with path.open("rb") as stream:
+                if stream.read(len(headers[0])) not in headers:
+                    return False
+    return True
+
+
 class ScriptAcceptance:
     """Freeze a trusted caller script,then check a separate final snapshot."""
 
@@ -248,7 +276,8 @@ class ScriptAcceptance:
         snapshot = Snapshot(request.workspace, folder / "workspace")
         tree = Workspace(snapshot.dir)
         inputs = {} if pending_path is not None else None
-        before = tree.revision(deadline=deadline, manifest=inputs)
+        revision = tree.input_revision if pending_path is not None else tree.revision
+        before = revision(deadline=deadline, manifest=inputs)
         command = [
             "python",
             "-B",
@@ -280,8 +309,8 @@ class ScriptAcceptance:
         deliverable = Path(request.workspace) if pending_path is not None else snapshot.dir
         missing = [p for p in request.spec.required_artifacts if not (deliverable / p).is_file()]
         outputs = {} if inputs is not None else None
-        after = tree.revision(deadline=deadline, manifest=outputs)
-        if inputs is not None and not inputs.items() <= outputs.items():
+        after = revision(deadline=deadline, manifest=outputs)
+        if inputs is not None and not _unchanged_inputs(inputs, outputs, request.workspace):
             acceptable = False
             reason = "independent check modified or removed a staged input"
         passed = (

@@ -254,7 +254,7 @@ class BehaviorReview:
             return None, None
         if (
             probe() != result
-            or Workspace(self.root).revision(deadline=deadline) != revision
+            or Workspace(self.root).input_revision(deadline=deadline) != revision
         ):
             self.events.append(dict(revision=revision, status="unconfirmed"))
             return None, None
@@ -303,7 +303,7 @@ class BehaviorReview:
             ):
                 self.events.append(dict(status="stale", call=call))
                 return None
-            revision = Workspace(root).revision(deadline=min(self.deadline, time.monotonic() + 1))
+            revision = Workspace(root).input_revision(deadline=min(self.deadline, time.monotonic() + 1))
         if revision == self.last:
             return None
         self.last = revision

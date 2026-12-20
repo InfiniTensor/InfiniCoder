@@ -384,7 +384,11 @@ class Workspace:
                 os.unlink(temp)
         return {"path": str(p.relative_to(self.root)), "before": actual, "after": sha256(encoded)}
 
-    def revision(self, excluded_paths=(), *, deadline=None, snapshot=False, manifest=None):
+    def input_revision(self, *, deadline=None, snapshot=False, manifest=None):
+        """Bind delivery to the filesystem inputs, including directory and permission changes."""
+        return self.revision(deadline=deadline, snapshot=snapshot, manifest=manifest, modes=True)
+
+    def revision(self, excluded_paths=(), *, deadline=None, snapshot=False, manifest=None, modes=False):
         """Hash the live tree or its projection under Snapshot's copy rules."""
         if snapshot:
             from infinicoder.verification.verification import SNAPSHOT_IGNORE
@@ -406,6 +410,8 @@ class Workspace:
 
         def record(path, value):
             rel = path.relative_to(self.root).as_posix()
+            if modes:
+                value = f"{path.lstat().st_mode:o}:{value}"
             hashes.append(rel + ":" + value)
             if manifest is not None:
                 manifest[rel] = value
@@ -430,6 +436,8 @@ class Workspace:
                 else:
                     regular.append(name)
             dirs[:] = sorted(regular)
+            if modes:
+                record(Path(folder), "directory")
             for name in sorted(links):
                 check_time()
                 path = Path(folder, name)
