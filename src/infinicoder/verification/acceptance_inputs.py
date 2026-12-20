@@ -42,17 +42,21 @@ def _matches_wal_index(original, checked, name, execution, deadline):
     db = Path(original) / name[:-4]
     wal = Path(original) / (name[:-4] + "-wal")
     index = Path(checked) / name
-    if not _sqlite_database(db) or any(
-        p.is_symlink() or not p.is_file() for p in (wal, Path(original) / name, index)
-    ):
+    # The durable manifest has already been compared. An absent WAL and
+    # an empty one carry the same committed data for index reconstruction.
+    if not _sqlite_database(db) or wal.is_symlink():
         return False
-    with wal.open("rb") as log:
-        if log.read(4) not in (b"", b"7\x7f\x06\x82", b"7\x7f\x06\x83"):
+    if wal.exists():
+        if not wal.is_file():
             return False
+        with wal.open("rb") as log:
+            if log.read(4) not in (b"", b"7\x7f\x06\x82", b"7\x7f\x06\x83"):
+                return False
     observed = _index_contents(index)
     if observed is None:
         return False
-    if observed == _index_contents(Path(original) / name):
+    previous = Path(original) / name
+    if previous.is_file() and observed == _index_contents(previous):
         return True
     # A rollback or checkpoint can leave an obsolete index. Only in this
     # case pay for a fresh SQLite recovery, independent of candidate code.
@@ -61,7 +65,8 @@ def _matches_wal_index(original, checked, name, execution, deadline):
     with TemporaryDirectory(dir=Path(checked).parent, prefix="wal-") as tmp:
         root = Path(tmp)
         shutil.copyfile(db, root / "input")
-        shutil.copyfile(wal, root / "input-wal")
+        if wal.exists():
+            shutil.copyfile(wal, root / "input-wal")
         command = [
             "python", "-I", "-S", "-B", "-c",
             "import sqlite3; db=sqlite3.connect('file:input?mode=ro',uri=True);"
@@ -79,32 +84,29 @@ def _matches_wal_index(original, checked, name, execution, deadline):
 
 def unchanged_inputs(inputs, outputs, original, checked, execution, deadline):
     """Check the frozen manifest first. Only derived indexes may need replay."""
-    # A new package, configuration or data file can change a check without
-    # changing any existing input. Keep build output outside the import tree.
-    for name in outputs.keys() - inputs.keys():
-        output = Path(checked) / name
-        if output.is_symlink() or not output.is_file() or output.stat().st_nlink != 1:
-            return False
-        if output.suffix == ".log":
+    indexes = []
+    for name in inputs.keys() | outputs.keys():
+        before, after = inputs.get(name), outputs.get(name)
+        if before == after:
             continue
+        # A removed input, mode change or link cannot be a derived output.
+        path = Path(checked) / name
+        if after is None or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            return False
+        if before is not None and before.partition(":")[0] != after.partition(":")[0]:
+            return False
+        if before is None and path.suffix == ".log":
+            continue
+
         base, _, kind = name.rpartition("-")
         if base not in inputs or not _sqlite_database(Path(original) / base):
             return False
         if kind == "shm":
-            if _index_contents(output) is None:
+            if name[:-4] + "-wal" not in outputs:
                 return False
-        elif kind not in ("wal", "journal") or output.stat().st_size:
+            indexes.append(name)
+        elif not (before is None and kind in ("wal", "journal") and path.stat().st_size == 0):
+            # Existing transaction logs must be byte-identical. A new,
+            # nonempty log can carry writes even if the main file is unchanged.
             return False
-    indexes = []
-    for name, value in inputs.items():
-        if outputs.get(name) == value:
-            continue
-        if not (
-            name.endswith("-shm") and name in outputs
-            and name[:-4] in inputs and name[:-4] + "-wal" in inputs
-            and outputs[name].partition(":")[0] == value.partition(":")[0]
-        ):
-            return False
-        indexes.append(name)
-    # Rebuild only after all durable inputs have been accounted for.
     return all(_matches_wal_index(original, checked, name, execution, deadline) for name in indexes)

@@ -357,6 +357,9 @@ class DeliveryTests(unittest.TestCase):
             db.executescript("pragma journal_mode=wal; create table rates(n); insert into rates values(2);")
             for suffix in ("", "-wal"):
                 shutil.copyfile(root / ("source.db" + suffix), self.workspace / ("rates" + suffix))
+            db.execute("pragma wal_checkpoint(TRUNCATE)").fetchall()
+            for suffix in ("", "-shm"):
+                shutil.copyfile(root / ("source.db" + suffix), self.workspace / ("settled" + suffix))
         index = self.workspace / "rates-shm"
         index.touch()
         state = root / "state"
@@ -364,9 +367,10 @@ class DeliveryTests(unittest.TestCase):
         script = root / "final.py"
         script.write_text(
             "import sqlite3\n"
-            "db = sqlite3.connect('file:rates?mode=ro', uri=True)\n"
-            "assert db.execute('select n from rates').fetchone() == (2,)\n"
-            "db.close()\nprint('1 passed')\n"
+            "for name in ('rates', 'settled'):\n"
+            "    db = sqlite3.connect(f'file:{name}?mode=ro', uri=True)\n"
+            "    assert db.execute('select n from rates').fetchone() == (2,)\n"
+            "    db.close()\nprint('2 passed')\n"
         )
         checker = ScriptAcceptance(script, CpuExecution(root / "scratch"))
         request = replace(self.delivery.request, acceptance_adapter=checker)
@@ -378,6 +382,7 @@ class DeliveryTests(unittest.TestCase):
             result, receipt = delivery.verify()
         self.assertTrue(result.passed and receipt["published"])
         self.assertEqual(index.read_bytes(), b"")
+        self.assertFalse((self.workspace / "settled-wal").exists())
 
     def test_dependency_change_invalidates_verdict(self):
         def concurrent(request):
