@@ -3,6 +3,24 @@
 import re
 
 
+# Keep descriptions of the supplied data and result separate from arbitrary
+# instructions. Only a single nominal phrase is supported, never code, paths,
+# conditional clauses, a state transition or a sequence of actions.
+_NOUN = r"[a-z]+(?:-[a-z]+)*(?:'s|')?"
+_DESCRIPTION = re.compile(
+    rf"(?:returns?|use|support) (?:(?:a|an|the) )?(?:{_NOUN} ){{0,2}}"
+    r"(?:lists?|dicts?|dictionaries|arrays?|sets?|strings?|values?|items?|data|"
+    r"inputs?|outputs?|results?|totals?|sums?|counts?|averages?|lengths?)"
+    r"(?: (?:containing|of|with) (?:the )?(?:input )?(?:items|elements|values|keys|dictionary|list)){0,2}",
+    re.I,
+)
+_IMMUTABLE = re.compile(r"do not mutate (?:arguments|inputs)|no (?:input )?mutation", re.I)
+
+
+def describes_io(clause):
+    return bool(_DESCRIPTION.fullmatch(clause) or _IMMUTABLE.fullmatch(clause))
+
+
 def _stream_probes(task, parameters):
     """Bind a declared one-shot integer stream and a nonnegative size argument.
 
@@ -46,7 +64,7 @@ def add_invariants(task, parameters, cases, origins, *, allow_stream=True):
         inputs = [*case["args"], *case.get("kwargs", {}).values()]
         if any(isinstance(a, (list, dict)) for a in inputs):
             if re.search(
-                r"(?:^|[.;]\s+)(?:do not mutate (?:arguments|inputs)|no (?:input )?mutation)"
+                rf"(?:^|[.;]\s+)(?:{_IMMUTABLE.pattern})"
                 r"(?=[.;]|$)",
                 task,
                 re.I,

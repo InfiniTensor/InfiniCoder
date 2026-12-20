@@ -4,7 +4,7 @@ import re
 import time
 
 from infinicoder.memory.native_memory import MemoryCapacityError
-from infinicoder.runtime.agent_execution import NativeLoopPolicy
+from infinicoder.runtime.agent_execution import CoreDeadline, NativeLoopPolicy
 from infinicoder.runtime.native_recovery import NativeRecovery
 
 
@@ -107,7 +107,12 @@ class NativeWindow:
         return sum(e["route"] == "refocus" for e in self.recovery.events)
 
     def count(self, packet):
-        count = self.counter(self.prepare(packet), self.deadline - time.monotonic())
+        try:
+            count = self.counter(self.prepare(packet), self.deadline - time.monotonic())
+        except TimeoutError as exc:
+            if time.monotonic() >= self.deadline:
+                raise CoreDeadline("coding deadline exhausted during token counting") from exc
+            raise
         if type(count) is not int or count < 0:
             raise ValueError("invalid chat token count")
         return count

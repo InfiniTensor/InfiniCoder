@@ -504,12 +504,14 @@ class NativeCompatibleTransport:
                             delivery.rejected(lease)
                     self.error(400, row["status"])
                 except Exception as error:
+                    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+                    status = 504 if isinstance(cause, TimeoutError) else 502
                     update(
                         status="dispatch_outcome_unknown"
                         if row["dispatch_attempted"]
                         else "not_dispatched",
                         error_type=type(error).__name__,
-                        http_status=504,
+                        http_status=status,
                     )
                     if delivery is not None:
                         from infinicoder.models.native_delivery_policy import (
@@ -523,7 +525,7 @@ class NativeCompatibleTransport:
                         else:
                             delivery.not_dispatched(lease, type(error).__name__)
                     self.error(
-                        504, "transport deadline or connection failure;unknown usage is not zero"
+                        status, "transport failure with unknown usage"
                     )
                 finally:
                     update(wall_s=time.monotonic() - tick)

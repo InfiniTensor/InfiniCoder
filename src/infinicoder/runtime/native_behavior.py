@@ -165,7 +165,7 @@ class BehaviorReview:
                 bound.cases, bound.origins, bound.hashes = public_examples(
                     request.spec.task, target.entry, None, read,
                     signature=target.signature if target.preserve_signature else None,
-                    omissions=bound.omissions,
+                    omissions=bound.omissions, instruction=review.covers_instruction,
                 )
                 required_keywords = any(
                     p.kind == Parameter.KEYWORD_ONLY and p.default is Parameter.empty

@@ -160,7 +160,7 @@ def _task_statements(task, omissions):
         start = end
 
 
-def public_examples(task, entry, parameters, read, *, signature=None, omissions=None):
+def public_examples(task, entry, parameters, read, *, signature=None, omissions=None, instruction=None):
     """Use explicit task assertions and tests designated by a public tests line."""
     cases = []
     origins = []
@@ -180,9 +180,6 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         cases.append(case)
         origins.append(dict(source=source, line=line))
 
-    # A replayable suite cannot depend on code outside the extracted
-    # assertions. The name of a setup call says nothing about its effects.
-    setup_call = re.compile(r"\w\s*\(")
     files = 0
     interrupted = False
     for number, statement in _task_statements(task, omissions):
@@ -207,24 +204,11 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
                 omissions.add("compound_assertion")
             continue
         interrupted = bool(cases)
-        # Setup/teardown surrounding the assertions is not executable evidence.
-        # Never evaluate arbitrary code from a task description.
-        try:
-            statements = ast.parse(text).body
-        except SyntaxError:
-            if "\n" in text:
-                omissions.add("incomplete_statement")
-            statements = ()
-        if re.match(
-            r"(?:async\s+)?(?:for|while|if|elif|else|try|except|with|def|class|match|case)\b.*:", text
-        ) or any(
-            not isinstance(stmt, ast.Expr) or any(isinstance(n, ast.Call) for n in ast.walk(stmt))
-            for stmt in statements
-        ):
-            omissions.add("unsupported_test_statement")
-        if setup_call.search(text) or re.search(r"\b(?:assert|raises|assertRaises)\b", text):
-            omissions.add("unsupported_test_statement")
+        # Positive coverage is required for every non-example statement.
+        # Unparsed prose may carry setup, state or an additional restriction.
         if not re.match(r"Public tests?\s*:", text, re.I):
+            if instruction is None or not instruction(text, entry):
+                omissions.add("unverified_instruction")
             continue
         match = re.fullmatch(r"(?i:Public tests?)\s*:\s*(tests/(?:\w+/)*test_\w+\.py)", text)
         if not match:

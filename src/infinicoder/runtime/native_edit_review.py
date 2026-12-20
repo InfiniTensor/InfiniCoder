@@ -12,6 +12,7 @@ import time
 
 from infinicoder.analysis.qualified_symbols import forwarding_chain
 from infinicoder.execution.native_delivery import source_bytes
+from infinicoder.verification.input_semantics import describes_io
 
 
 _PATH = r"[\w./-]+"
@@ -44,6 +45,7 @@ _PROTECTED = re.compile(
     re.IGNORECASE,
 )
 _DENY_PATH = re.compile(_DENY + r"[`'\"]?[\w./-]+\.\w+", re.IGNORECASE)
+_TEST_EXCLUSION = re.compile(_DENY + r"(?:the )?tests\b", re.IGNORECASE)
 _PRESERVE = re.compile(
     r"(?:^|[.!?;。！？；\n])\s*(?:please[ \t]+)?"
     r"(?:(?:keep|preserve|do not (?:modify|change|alter))[ \t]+"
@@ -170,6 +172,7 @@ class NativeEditReview:
             scope is None or None in protected or len(protected) != len(_DENY_PATH.findall(instructions))
         )
         self.sources, self.function = scope or ((), None)
+        self.protect_tests = bool(_TEST_EXCLUSION.search(instructions))
         self.protected = frozenset(path for path in protected if path is not None)
         self.artifacts = tuple(spec.required_artifacts)
         self.entries = ()
@@ -181,17 +184,51 @@ class NativeEditReview:
         self.events = []
         self.advised = set()
 
+    def covers_instruction(self, text, entry):
+        """Only understood declarations can accompany an executable example.
+
+        A recognized fragment inside free prose is useful for hints, but it
+        cannot rule out additional setup or a conflicting edit boundary.
+        """
+        instructions = _instructions(text).strip()
+        for sentence in re.split(r"(?<=\.)[ \t]+", instructions):
+            clause = sentence.removesuffix(".")
+            if self.sources and (_ONLY.fullmatch(clause) or _FILES.fullmatch(clause)):
+                continue
+            if self.protected and _PROTECTED.fullmatch(clause):
+                continue
+            if self.preserve_interfaces and _PRESERVE.fullmatch(clause):
+                continue
+            if re.fullmatch(r"(?i:fix|implement) " + re.escape(entry), clause):
+                continue
+            if describes_io(clause):
+                continue
+            if self.protect_tests and _TEST_EXCLUSION.fullmatch(clause):
+                continue
+            return False
+        return True
+
+    def _protected(self, path):
+        if path in self.protected:
+            return True
+        file = PurePosixPath(path)
+        return self.protect_tests and (
+            any(part in ("test", "tests") for part in file.parts)
+            or file.stem.startswith("test") or file.stem.endswith("_test")
+            or file.name == "conftest.py"
+        )
+
     def permits_repair(self, path):
         """Narrow automatic edits within the caller's existing permissions."""
         return (
             not self.ambiguous_scope
             and (not self.directories or path.startswith(self.directories))
             and (not self.sources or path in self.sources)
-            and path not in self.protected
+            and not self._protected(path)
         )
 
     def review(self, action, call, *, can_retry):
-        if not (self.directories or self.sources or self.entries or self.protected):
+        if not (self.directories or self.sources or self.entries or self.protected or self.protect_tests):
             return None
         path = write_target(action.get("command", ""))
         if not path:
@@ -237,7 +274,7 @@ class NativeEditReview:
             return self._scope(path, self.directories, "directory_scope")
         if path in self.artifacts:
             return None
-        if path in self.protected:
+        if self._protected(path):
             return EditDecision("protected_file", path, f"The task requires {path} unchanged.")
         if self.sources:
             if path not in self.sources:
