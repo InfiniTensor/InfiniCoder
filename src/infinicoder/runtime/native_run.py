@@ -367,9 +367,14 @@ class NativeRunCore:
                                 )
                             )
                             if review_behavior:
+                                from infinicoder.execution.native_cpu import ScriptAcceptance
                                 from infinicoder.runtime.native_behavior import BehaviorReview
 
-                                agent.behavior = BehaviorReview.bind(request, edit_review, deadline)
+                                # Only stage an overlay when the independent verifier
+                                # follows the workspace in the supplied request.
+                                checker = request.acceptance_adapter
+                                if getattr(type(checker), "verify", None) is ScriptAcceptance.verify:
+                                    agent.behavior = BehaviorReview.bind(request, edit_review, deadline)
                             if callable(bind_auxiliary):
                                 auxiliary = AuxiliaryCallBudget(
                                     request,
@@ -503,7 +508,12 @@ class NativeRunCore:
                 verify_scope = scope_adapter.verify_scope if scope_adapter is not None else None
                 if callable(verify_scope):
                     verify_scope(request)
-                if publication is None:
+                if (
+                    coding_complete and error is None and agent is not None
+                    and agent.behavior is not None and agent.behavior.pending is not None
+                ):
+                    final = agent.behavior.verify_pending()
+                elif publication is None:
                     final = request.acceptance_adapter.verify(request)
                 elif (coding_complete and error is None) or recovery:
                     final, receipt = publication.verify(recovery=recovery)

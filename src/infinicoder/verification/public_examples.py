@@ -79,7 +79,7 @@ def _example(node, entry, parameters, signature=None):
     return None
 
 
-def _public_tests(tree, entry):
+def _public_tests(tree, entry, omissions):
     """Only flat tests importing the exact entry and containing literal assertions."""
     module, _, symbol = entry.rpartition(".")
     imports = []
@@ -90,7 +90,10 @@ def _public_tests(tree, entry):
             imports.extend(
                 (a.asname or module) + "." + symbol for a in node.names if a.name == module
             )
-        elif not isinstance(node, (ast.FunctionDef, ast.Expr)):
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        elif not isinstance(node, ast.FunctionDef):
+            omissions.add("unsupported_test_module")
             return
     if len(imports) != 1:
         return
@@ -110,12 +113,17 @@ def _public_tests(tree, entry):
         ):
             for node in fn.body:
                 yield node, imports[0]
+        elif isinstance(fn, ast.FunctionDef) and fn.name.startswith("test"):
+            # pytest.raises, fixtures and other executable test bodies may
+            # contain no Assert nodes at all.
+            omissions.add("unsupported_test_body")
 
 
 def public_examples(task, entry, parameters, read, *, signature=None, omissions=None):
     """Use explicit task assertions and tests designated by a public tests line."""
-    seen = {}
-    origins = {}
+    cases = []
+    origins = []
+    hashes = {}
     if omissions is None:
         omissions = set()
 
@@ -124,45 +132,47 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         if case is None:
             omissions.add("unsupported_assertion")
             return
-        # Input iteration order is observable, even for nested dictionaries.
-        key = json.dumps([case["args"], case.get("kwargs"), case.get("iterator")])
-        if key in seen and json.dumps(seen[key]["expect"], sort_keys=True) != json.dumps(
-            case["expect"], sort_keys=True
-        ):
-            raise ValueError("conflicting public examples")
-        seen[key] = case
-        origins[key] = dict(source=source, line=line)
+        # Identical calls may observe or change state. Count every occurrence.
+        if len(cases) >= 4:
+            omissions.add("case_limit")
+            return
+        cases.append(case)
+        origins.append(dict(source=source, line=line))
 
-    paths = []
+    files = 0
     for number, text in enumerate(task.splitlines(), 1):
         text = text.strip()
-        if text.startswith("assert "):
+        if re.match(r"assert\b", text):
             statements = ast.parse(text).body
             if len(statements) == 1:
                 add(statements[0], entry, "task", number)
             else:
                 omissions.add("compound_assertion")
-        path = re.fullmatch(r"Public tests?:\s*(tests/(?:\w+/)*test_\w+\.py)", text)
-        if path and path[1] not in paths:
-            paths.append(path[1])
-    hashes = {}
-    if len(paths) > 2:
-        omissions.add("file_limit")
-    for path in paths[:2]:
+            continue
+        if re.search(r"\b(?:assert|raises|assertRaises)\b", text):
+            omissions.add("unsupported_test_statement")
+        if not re.match(r"Public tests?\s*:", text, re.I):
+            continue
+        match = re.fullmatch(r"(?i:Public tests?)\s*:\s*(tests/(?:\w+/)*test_\w+\.py)", text)
+        if not match:
+            omissions.add("unsupported_test_path")
+            continue
+        files += 1
+        if files > 2:
+            omissions.add("file_limit")
+            continue
+        path = match[1]
         raw = read(path)
         if len(raw) > 32768:
             omissions.add("file_size")
             continue
         hashes[path] = sha256(raw)
         tree = ast.parse(raw)
-        examples = list(_public_tests(tree, entry))
+        examples = list(_public_tests(tree, entry, omissions))
         if not examples or len(examples) != sum(
             isinstance(node, ast.Assert) for node in ast.walk(tree)
         ):
             omissions.add("partial_test_file")
         for node, name in examples:
             add(node, name, path, node.lineno)
-    if len(seen) > 4:
-        omissions.add("case_limit")
-    keys = list(seen)[:4]
-    return [seen[k] for k in keys], [origins[k] for k in keys], hashes
+    return cases, origins, hashes

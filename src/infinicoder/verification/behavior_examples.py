@@ -47,8 +47,11 @@ for case in json.loads(sys.argv[3]):
         initial = operator.length_hint(stream)
     try:
         value = fn(*args, **kwargs)
-    except MemoryError:
-        raise
+    except (OSError, MemoryError, ImportError) as exc:
+        # The read-only mount and resource limits differ from normal execution.
+        # An infrastructure error invalidates the entire sequence.
+        print(json.dumps(dict(unavailable=type(exc).__name__, errno=getattr(exc, 'errno', None))))
+        break
     except Exception as exc:
         row = {'raises': type(exc).__name__}
         assertion_failed = 'expect' in expected
@@ -107,8 +110,16 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
         execution.command_argv(argv), root, min(3, remaining), 4096, spool_cap=16384
     )
     lines = result.output.splitlines()
-    if result.timed_out or result.exit_code or len(lines) != len(cases):
+    if result.timed_out or result.exit_code or result.truncated or not lines:
         return {"status": "unavailable", "endpoint": endpoint}
+    last = json.loads(lines[-1])
+    if isinstance(last, dict) and "unavailable" in last:
+        return dict(
+            status="unavailable", endpoint=endpoint, error=last["unavailable"],
+            errno=last.get("errno"),
+        )
+    if len(lines) != len(cases):
+        return dict(status="unavailable", endpoint=endpoint)
     mismatch = None
     for case, line in zip(cases, lines):
         row = json.loads(line)

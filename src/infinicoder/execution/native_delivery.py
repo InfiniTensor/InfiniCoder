@@ -1,6 +1,6 @@
 """Separate exploratory writes from one explicitly declared source deliverable."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 import time
 
@@ -71,6 +71,55 @@ class EditCheckpoint:
 
     def matches(self, data):
         return self.completed == sha256(data)
+
+
+@dataclass(frozen=True)
+class PendingEdit:
+    """Immutable single-file overlay awaiting the caller's independent verdict."""
+
+    path: str
+    revision: str
+    before: str
+    data: bytes
+
+    def verify(self, request, directory, deadline_at):
+        from infinicoder.execution.native_cpu import ScriptAcceptance
+
+        deadline = deadline_at()
+        origin = Workspace(request.workspace, [self.path], preserve_mode=True)
+
+        def check_origin():
+            if (
+                origin.revision(deadline=deadline) != self.revision
+                or sha256(source_bytes(request.workspace, self.path)) != self.before
+            ):
+                raise ValueError("workspace changed during isolated execution")
+
+        check_origin()
+        clean = Snapshot(request.workspace, directory)
+        target = Workspace(clean.dir, [self.path], preserve_mode=True)
+        if target.revision(deadline=deadline) != self.revision:
+            raise ValueError("workspace changed during checkout")
+        changed = sha256(self.data) != self.before
+        if changed:
+            target.replace_source(self.path, self.before, self.data, deadline=deadline)
+        revision = target.revision(deadline=deadline)
+        checker = request.acceptance_adapter
+        kwargs = {"deadline": deadline} if isinstance(checker, ScriptAcceptance) else {}
+        final = checker.verify(replace(request, workspace=clean.dir), **kwargs)
+        if not isinstance(final, FinalAcceptance) or type(final.passed) is not bool:
+            raise TypeError("independent final verdict required")
+        # The owner may shorten the remaining budget during verification.
+        deadline = min(deadline, deadline_at())
+        if (
+            target.revision(deadline=deadline) != revision
+            or source_bytes(clean.dir, self.path) != self.data
+        ):
+            raise ValueError("delivery changed during verification")
+        check_origin()
+        if final.passed and changed:
+            origin.replace_source(self.path, self.before, self.data, deadline=deadline)
+        return final
 
 
 class FileDelivery:
@@ -189,31 +238,14 @@ class FileDelivery:
             raise ValueError("workspace changed during isolated execution")
 
     def verify(self, *, recovery=None):
-        from infinicoder.execution.native_cpu import ScriptAcceptance
-
         self._check_origin()
         data = source_bytes(self.draft.workspace, self.path)
         if not self.edits.matches(data) or (recovery and self.checkpoint is None):
             raise ValueError("no current completed edit for interrupted delivery")
         data, comparison = self._select(data)
-        clean = Snapshot(self.request.workspace, self.directory / "delivery")
-        target = Workspace(clean.dir, [self.path], preserve_mode=True)
         digest = sha256(self.before)
-        if data != self.before:
-            target.replace_source(self.path, digest, data)
-        revision = clean.revision()
-        if time.monotonic() >= self.deadline:
-            raise TimeoutError("delivery deadline exhausted before final check")
-        checker = self.request.acceptance_adapter
-        kwargs = {"deadline": self.deadline} if isinstance(checker, ScriptAcceptance) else {}
-        final = checker.verify(replace(self.request, workspace=clean.dir), **kwargs)
-        if not isinstance(final, FinalAcceptance) or type(final.passed) is not bool:
-            raise TypeError("independent final verdict required")
-        if clean.revision() != revision or source_bytes(clean.dir, self.path) != data:
-            raise ValueError("delivery changed during verification")
-        self._check_origin()
-        if final.passed and data != self.before:
-            self.origin.replace_source(self.path, digest, data, deadline=self.deadline)
+        pending = PendingEdit(self.path, self.revision, digest, data)
+        final = pending.verify(self.request, self.directory / "delivery", lambda: self.deadline)
         return final, dict(
             path=self.path,
             before=digest,

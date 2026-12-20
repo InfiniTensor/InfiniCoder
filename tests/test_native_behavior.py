@@ -294,27 +294,36 @@ class BehaviorReviewTests(unittest.TestCase):
         final = self.root.parent / "final.py"
         final.write_text("import layout\nassert layout.size([3, 4]) == 2\nprint('1 passed')\n")
         task = TaskSpec("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
-        for enhanced in (False, True):
-            with self.subTest(enhanced=enhanced), patch(
+        overfit = reply("echo 'def size(values): return 1' > totals.py")
+        for mode, proposal in (("baseline", repair), ("reject", overfit), ("accept", repair)):
+            enhanced = mode != "baseline"
+            before = self.source.read_bytes()
+            with self.subTest(mode=mode), patch(
                 "infinicoder.models.native_transport.LocalChatCounter", return_value=Counter()
             ), patch(
                 "infinicoder.models.infinilm_client.InfiniLMTextModel.query",
-                side_effect=[submit, repair, submit],
+                side_effect=[submit, proposal, submit],
             ):
                 result = solve(
-                    task, self.root, self.root.parent / f"state-{enhanced}",
+                    task, self.root, self.root.parent / f"state-{mode}",
                     policy=SolvePolicy(backend="native", enhancements=enhanced),
                     model_config=ModelConfig("http://127.0.0.1:1/v1", "scripted", max_output_tokens=512),
                     budget=CoreBudget(15, 60, 10), tokenizer_path="unused", check_script=final,
                 )
-                self.assertEqual(result.success, enhanced, result)
+                self.assertEqual(result.success, mode == "accept", result)
                 self.assertEqual(result.agent_calls, 3 if enhanced else 1)
                 self.assertEqual(result.native_result["behavior_review_bound"], enhanced)
                 self.assertFalse((self.root / "scratch").exists())
                 if enhanced:
                     events = result.native_result["behavior_reviews"]
                     self.assertIn("repair_isolated", [e["status"] for e in events])
-                    self.assertEqual(events[-1]["status"], "repair_published")
+                    self.assertEqual(events[-2]["status"], "repair_pending")
+                    if mode == "accept":
+                        self.assertEqual(events[-1]["status"], "repair_published")
+                        self.assertIn("len(values)", self.source.read_text())
+                    else:
+                        self.assertEqual(events[-1]["reason"], "independent_rejection")
+                        self.assertEqual(self.source.read_bytes(), before)
                 else:
                     self.assertFalse(any(result.native_result["loop_policy"].values()))
 
@@ -387,7 +396,7 @@ class BehaviorReviewTests(unittest.TestCase):
             self.assertEqual([e["call_limit"] for e in review.events if "call_limit" in e], [4])
         self.assertEqual(review.events[-1]["status"], "repair_discarded")
 
-    def test_only_verified_source_is_published(self):
+    def test_public_checks_stage_only_the_target_for_independent_acceptance(self):
         before = self.source.read_bytes()
         with self.isolated() as (review, env):
             result = env.execute(
@@ -396,8 +405,9 @@ class BehaviorReviewTests(unittest.TestCase):
             self.assertEqual(result["returncode"], 0)
             self.assertEqual(self.source.read_bytes(), before)
             self.assertIsNone(review.observe(4, submitting=True))
-        self.assertEqual(review.events[-1]["status"], "repair_published")
-        self.assertIn("len(values)", self.source.read_text())
+        self.assertEqual(review.events[-1]["status"], "repair_pending")
+        self.assertIn(b"len(values)", review.pending.data)
+        self.assertEqual(self.source.read_bytes(), before)
         self.assertFalse((self.root / "note").exists())
 
     def test_timeout_then_submission_cannot_publish_a_partial_repair(self):
@@ -466,8 +476,9 @@ class BehaviorReviewTests(unittest.TestCase):
         self.api.write_text(prefix + "def count(values): return -1\n")
         with self.isolated(review) as (review, env):
             env.execute({"command": "sed -i 's/return -1/return len(values)/' layout.py"})
-        self.assertEqual(review.events[-1]["status"], "repair_published")
-        self.assertEqual(self.api.read_text(), prefix + "def count(values): return len(values)\n")
+        self.assertEqual(review.events[-1]["status"], "repair_pending")
+        self.assertEqual(review.pending.data.decode(), prefix + "def count(values): return len(values)\n")
+        self.assertEqual(self.api.read_text(), prefix + "def count(values): return -1\n")
 
     def test_modified_facade_cannot_approve_a_broken_implementation(self):
         before = self.source.read_bytes()
@@ -508,9 +519,8 @@ class BehaviorReviewTests(unittest.TestCase):
         self.source.write_text("def size(values): return len(values)\n")
         self.assertIsNone(review.observe(5, submitting=True))
 
-    def test_conflicts_and_nonliteral_contracts_do_not_produce_feedback(self):
+    def test_nonliteral_or_unrelated_contracts_do_not_produce_feedback(self):
         for lines in (
-            "assert layout.size([1]) == 1\nassert layout.size([1]) == 0",
             "assert layout.size(run()) == 1",
             "assert layout.size([1],2) == 1",
             "assert other.size([]) == 1",
@@ -518,6 +528,72 @@ class BehaviorReviewTests(unittest.TestCase):
             review = self.review("Repair layout.size. Preserve public interfaces.\n" + lines)
             self.assertIsNone(review.observe(3, submitting=True))
             self.assertFalse(review.cases)
+
+    def test_repeated_calls_preserve_order_and_state(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text(
+            "last = 0\ndef size(values):\n    global last\n"
+            "    last, previous = sum(values), last\n    return previous + last\n"
+        )
+        review = self.review(
+            "Only edit totals.py.\nassert(totals.size([5]) == 5)\n"
+            "assert totals.size([]) == 5\nassert totals.size([5]) == 5\n"
+            "assert totals.size([2]) == 7"
+        )
+        self.assertEqual([row["line"] for row in review.origins], [2, 3, 4, 5])
+        self.assertIsNone(review.observe(2, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "matched")
+        self.source.write_text(
+            "n = 0\ndef size(values):\n    global n\n    n += sum(values)\n    return n\n"
+        )
+        self.assertIn("task:4", review.observe(3, submitting=True))
+
+    def test_exception_tests_without_assert_nodes_prevent_partial_approval(self):
+        path = self.root / "tests/test_size.py"
+        path.parent.mkdir()
+        path.write_text(
+            "from layout import size\nimport pytest\n"
+            "def test_value():\n    assert size([1]) == 1\n"
+            "def test_error():\n    with pytest.raises(ValueError):\n        size(None)\n"
+        )
+        review = self.review("Fix layout.size. Keep interfaces.\nPublic tests: tests/test_size.py")
+        self.assertIn("unsupported_test_body", review.omissions)
+        self.assertEqual(len(review.cases), 1)
+
+    def test_read_only_mount_failure_invalidates_the_entire_probe(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text(
+            "def size(values):\n    if values: open('probe.tmp', 'w').close()\n    return 0\n"
+        )
+        review = self.review(
+            "Only edit totals.py.\nassert totals.size([]) == 1\nassert totals.size([1]) == 1"
+        )
+        self.assertIsNone(review.observe(1, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "unavailable")
+        self.assertEqual(review.repairs, 0)
+        self.assertFalse((self.root / "probe.tmp").exists())
+
+    def test_scope_and_signature_advice_do_not_mask_actual_failures(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        case = "\nassert totals.size([2]) == 1"
+        unchanged = self.review("Implement size. Allowed scope: size in totals.py." + case)
+        self.assertIn("failed twice", unchanged.observe(1, submitting=True))
+        renamed = self.review("Fix totals.size. Preserve interfaces." + case)
+        self.source.write_text("def size(data): return -1\n")
+        self.assertIn("failed twice", renamed.observe(1, submitting=True))
+
+    def test_new_list_constraint_accepts_descriptive_suffixes(self):
+        for suffix in (" containing the sorted values.", ", preserving the input."):
+            review = self.review(
+                "Only edit totals.py. Return a new list" + suffix + "\nassert totals.size([]) == []"
+            )
+            self.assertIs(review.cases[0]["aliases_input"], False)
 
     def test_named_tests_are_frozen_without_executing_the_module(self):
         f = self.root / "tests/test_size.py"

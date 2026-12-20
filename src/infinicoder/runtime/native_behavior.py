@@ -7,6 +7,8 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from inspect import Parameter, Signature
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from infinicoder.analysis.qualified_symbols import forwarding_chain, public_signature
 from infinicoder.execution.native_cpu import CpuExecution
@@ -109,7 +111,7 @@ def locate_target(review, task):
         if review.sources or review.directories:
             # A literal assertion can name the entry even without a separate
             # instruction to preserve interfaces.
-            entries.extend(re.findall(r"(?m)^\s*assert\s+(\w+(?:\.\w+)+)\s*\(", task))
+            entries.extend(re.findall(r"(?m)^\s*assert\b[ \t(]*(\w+(?:\.\w+)+)\s*\(", task))
         matches = []
         for entry in list(dict.fromkeys(entries))[:12]:
             boundary = scoped.chain[-1][:2] if scoped else None
@@ -204,6 +206,25 @@ class BehaviorReview:
         self.warned = set()
         self.root = request.workspace
         self.trial = None
+        self.pending = None
+
+    def verify_pending(self):
+        """Consume the only final check after the coding sandbox has closed."""
+        pending, self.pending = self.pending, None
+        event = dict(status="repair_discarded", reason="verification_error", path=pending.path)
+        try:
+            with TemporaryDirectory(dir=self.request.state_dir, prefix="accept-") as folder:
+                final = pending.verify(self.request, Path(folder) / "source", lambda: self.deadline)
+            if final.passed:
+                event = dict(
+                    status="repair_published", path=pending.path, before=pending.before,
+                    after=sha256(pending.data), original_revision=pending.revision,
+                )
+            else:
+                event["reason"] = "independent_rejection"
+            return final
+        finally:
+            self.events.append(event)
 
     def repair_exhausted(self):
         return self.trial is not None and self.trial.exhausted()
@@ -311,8 +332,11 @@ class BehaviorReview:
             reason = "The requested function body is unchanged."
         elif target.signature_changed(root):
             reason = "Restore the public signature, including keyword names and defaults."
-        elif self.cases:
-            reason, failed_case = self._check(revision)
+        if self.cases:
+            # Scope and signature advice cannot replace the executable check.
+            failure, failed_case = self._check(revision)
+            if failure:
+                reason = failure if not reason else f"{reason} {failure}"
         self.events.append(
             dict(
                 status="inspected",

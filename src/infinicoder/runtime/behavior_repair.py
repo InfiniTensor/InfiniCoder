@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import os
 import time
 
-from infinicoder.execution.native_delivery import EditCheckpoint, source_bytes
+from infinicoder.execution.native_delivery import EditCheckpoint, PendingEdit, source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
 from infinicoder.verification.behavior_examples import check_endpoint
 from infinicoder.verification.verification import SNAPSHOT_IGNORE, Snapshot
@@ -157,6 +157,6 @@ class RepairTrial(ExitStack):
             return dict(status="repair_discarded", reason="signature")
         if self.original.revision(deadline=deadline) != self.revision:
             return dict(status="repair_discarded", reason="source_changed")
-        edit = self.original.replace_source(target.path, self.digest, data, deadline=deadline)
+        review.pending = PendingEdit(target.path, self.revision, self.digest, data)
         check = "scope_and_examples" if target.scope else "examples"
-        return dict(status="repair_published", check=check, **edit)
+        return dict(status="repair_pending", check=check, path=target.path, after=sha256(data))
