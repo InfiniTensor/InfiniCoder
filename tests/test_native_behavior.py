@@ -488,7 +488,8 @@ class BehaviorReviewTests(unittest.TestCase):
         with self.isolated() as (review, env):
             for command in (
                 "env bash -c 'echo partial > totals.py; false; true'",
-                r"find . -name totals.py -exec false {} \; > totals.py",
+                r"env -u PYTHONPATH timeout -k 1 5 find . -name totals.py -exec false {} \; > totals.py",
+                "env --unknown cp totals.py copy",
                 "cat <(echo 'def size(values): return 1'; exit 7) > totals.py",
                 'out=totals.py; printf %s "$(false)" > "${out}"',
                 "cat > totals.py <<EOF\n$(false)\nEOF",
@@ -496,7 +497,7 @@ class BehaviorReviewTests(unittest.TestCase):
                 result = env.execute({"command": command})
                 self.assertNotEqual(result["returncode"], 0)
                 self.assertEqual((review.root / "totals.py").read_bytes(), self.source.read_bytes())
-            for command in ("echo text > source", "env LC_ALL=C timeout 5 cp source copy"):
+            for command in ("echo text > source", "env -u X LC_ALL=C timeout --kill-after=1 5 cp source copy"):
                 self.assertEqual(env.execute({"command": command})["returncode"], 0)
             result = env.execute({"command": (
                 "out=totals.py; cat > \"${out}\" <<'PY'\n"

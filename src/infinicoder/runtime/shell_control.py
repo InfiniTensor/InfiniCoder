@@ -5,6 +5,7 @@ that an external program cannot fork, or authorize stopping an agent task.
 Unsupported shell constructs remain unknown, rather than guessed safe.
 """
 
+import getopt
 import re
 
 
@@ -37,6 +38,76 @@ _VALUE = re.compile(r"\$\{[A-Za-z_]\w*\}|\$\(\([0-9 \t+*/%<>&|^~!-]+\)\)")
 _HERE = re.compile(
     r"""<<[ \t]*(['"]?)([A-Za-z_]\w*)\1[ \t]*([^\n]*)\n"""
 )
+
+
+# Option arity belongs to the utility, not to the shell lexer. getopt stops
+# at the first operand. Unrecognized options must never become executables.
+_WRAPPERS = {
+    "env": ("iu:C:0", ("ignore-environment", "unset=", "chdir=", "null")),
+    "timeout": ("vk:s:", ("verbose", "foreground", "preserve-status", "kill-after=", "signal=")),
+    "command": ("p", ()),
+    "nice": ("n:", ("adjustment=",)),
+    "nohup": ("", ()),
+}
+_FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir"}
+_DYNAMIC = re.compile(r"[$*?\[]")
+
+
+def _invocation(argv):
+    """Resolve a statically identified utility and its own operands."""
+    while argv:
+        name, args = argv[0].rsplit("/", 1)[-1], argv[1:]
+        if not name or _DYNAMIC.search(name):
+            return None
+        if name not in _WRAPPERS:
+            return name, args
+        # Expansions can shift option, duration and command boundaries.
+        if any(_DYNAMIC.search(arg) for arg in args):
+            return None
+        try:
+            _, argv = getopt.getopt(args, *_WRAPPERS[name])
+        except getopt.GetoptError:
+            return None
+        if name == "env":
+            while argv and _ASSIGNMENT.match(argv[0]):
+                argv = argv[1:]
+        elif name == "timeout":
+            if not argv or not re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", argv[0]):
+                return None
+            argv = argv[1:]
+    return None
+
+
+def _reports_failure(argv):
+    """Check status propagation at each execution boundary, not in data words."""
+    invocation = _invocation(argv)
+    if not invocation:
+        return False
+    name, args = invocation
+    if name in _DATA_COMMANDS:
+        return True
+    if name in _COMPOUND or name in _SHELLS or name in {
+        "!", ".", "eval", "exec", "set", "shopt", "source", "trap",
+    }:
+        return False
+    if name == "find":
+        # Only the batch form propagates a child failure to find's exit
+        # status. Validate its child as a command, including nested wrappers.
+        if any("$" in arg for arg in args):
+            return False
+        for i, arg in enumerate(args):
+            if arg not in _FIND_ACTIONS:
+                continue
+            if arg not in ("-exec", "-execdir") or ";" in args[i + 1:]:
+                return False
+            end = next((j for j in range(i + 2, len(args))
+                        if args[j - 1:j + 1] == ["{}", "+"]), None)
+            if end is None or not _reports_failure(args[i + 1:end - 1]):
+                return False
+        return True
+    # An opaque launcher may itself dispatch a shell or a find predicate.
+    return not any(arg.rsplit("/", 1)[-1] in _SHELLS or arg in _FIND_ACTIONS
+                   or arg in ("eval", "source") for arg in args)
 
 
 def _literal_document_end(command, start):
@@ -162,6 +233,12 @@ def _classify(command, *, guarded):
                 finish_word()
                 i = end
                 continue
+        if guarded and command.startswith("{}", i):
+            if word_start is None:
+                word_start = i
+            word.append("{}")
+            i += 2
+            continue
         if c in "(){}" or command.startswith("<<", i):
             return result("unknown", "unsupported_compound_or_heredoc", i, command[i : i + 2])
         if c.isspace():
@@ -201,35 +278,23 @@ def _classify(command, *, guarded):
     if quote is not None:
         return result("unknown", "unclosed_quote", quote_start, quote)
     finish_word()
-    executor = None
-    find_action = False
-    for value, position, first in words:
-        if guarded:
-            if first:
-                executor = None
-                find_action = False
-            elif executor == "env" and (value == "--" or _ASSIGNMENT.match(value)):
-                continue
-            elif executor == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", value):
-                executor = None
-                continue
-            first = first or executor in (None, "env")
-        if guarded and first and value in ("!", "set", "shopt", "exec"):
-            return result("unknown", "unverified_exit_status", position, value)
-        name = value.rsplit("/", 1)[-1]
-        if first:
-            executor = name
-        if guarded and executor == "find":
-            if value in ("-exec", "-execdir", "-ok", "-okdir"):
-                find_action = True
-            elif find_action and value == ";":
-                # The semicolon form only sets a predicate, not find's status.
-                return result("unknown", "unverified_child_status", position, value)
-        data_arguments = guarded and executor in _DATA_COMMANDS
-        if not data_arguments and (name in _SHELLS or value in ("eval", "source")):
-            return result("unknown", "unsupported_shell_executor_word", position, value)
-        if first and (value in _COMPOUND or value in (".", "trap")):
-            return result("unknown", "unsupported_compound_command", position, value)
+    if guarded:
+        argv = []
+        for value, position, first in words:
+            if first and argv:
+                if not _reports_failure(argv):
+                    return result("unknown", "unverified_exit_status")
+                argv = []
+            if not (first and _ASSIGNMENT.match(value)):
+                argv.append(value)
+        if argv and not _reports_failure(argv):
+            return result("unknown", "unverified_exit_status")
+    else:
+        for value, position, first in words:
+            if value.rsplit("/", 1)[-1] in _SHELLS or value in ("eval", "source"):
+                return result("unknown", "unsupported_shell_executor_word", position, value)
+            if first and (value in _COMPOUND or value in (".", "trap")):
+                return result("unknown", "unsupported_compound_command", position, value)
     if background is not None:
         return result("explicit_background", "asynchronous_list_operator", background, "&")
     if not words:
