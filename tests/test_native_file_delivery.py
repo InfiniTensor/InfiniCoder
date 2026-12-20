@@ -224,6 +224,13 @@ class DeliveryTests(unittest.TestCase):
         ):
             _, evidence = delivery._select(source.read_bytes())
             self.assertEqual(evidence["reason"], "different_test_counts")
+        with patch.object(checker, "probe_source", side_effect=[
+            (1, {"status": "failed", "failed": 1}),
+            (0, {"status": "passed", "passed": 1}),
+        ]):
+            current, evidence = delivery._select(source.read_bytes())
+            self.assertEqual(current, source.read_bytes())
+            self.assertEqual(evidence["selected"], "after")
         with patch.object(checker, "verify", wraps=checker.verify) as verify:
             result, receipt = delivery.verify()
         verify.assert_called_once()

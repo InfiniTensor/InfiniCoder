@@ -114,6 +114,8 @@ class BehaviorReviewTests(unittest.TestCase):
             self.assertIsNone(self.review(task.format(path)))
         for restriction in ("- Only edit layout.py.", "Do not modify `totals.py`."):
             self.assertIsNone(self.review(f"Fix layout.size. Preserve interfaces.\n{restriction}"))
+        for new_path in ("config.toml", "./config.toml", "assets/settings.cfg"):
+            self.assertIsNone(self.review(f"Only edit {new_path}. Preserve interfaces. Fix layout.size."))
         explicit = self.review("Only edit totals.py.\nassert layout.size([1]) == 1")
         self.assertEqual(explicit.cases, review.cases)
 
@@ -572,6 +574,11 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIn("signature", review.observe(4, submitting=True))
         self.source.write_text("def size(values): return len(values)\n")
         self.assertIsNone(review.observe(5, submitting=True))
+        for encoding in ("utf-8", "utf-8-sig"):
+            self.source.write_bytes("def size(x=1): return 0\n".encode(encoding))
+            review = self.review("Allowed scope: size in totals.py.")
+            self.source.write_bytes("def size(x=2): return x\n".encode(encoding))
+            self.assertIn("signature", review.observe(1, submitting=True))
 
     def test_nonliteral_or_unrelated_contracts_do_not_produce_feedback(self):
         for lines in (
@@ -624,6 +631,7 @@ class BehaviorReviewTests(unittest.TestCase):
         for body in (
             f"totals.reset(\n    1\n)\n{assertion}",
             f"Don't change tests. First call `totals.size([1])`.\n{assertion}",
+            f"First call `bootstrap.seed()`.\n{assertion}",
             f"{assertion}\ntotals.reset()\n{assertion}",
             f"for _ in range(2):\n    {assertion}\n{assertion}",
         ):
@@ -641,6 +649,8 @@ class BehaviorReviewTests(unittest.TestCase):
         for setup in ("import initial_state", "from totals import size as iter"):
             path.write_text(f"import totals\n{setup}\ndef test_a(): {assertion}\n")
             self.assertTrue(self.review(task).omissions)
+        path.write_text(f"import totals\ndef test_a() -> totals.size([]): {assertion}\n")
+        self.assertTrue(self.review(task).omissions)
         path.write_text(f"import totals\ndef test_a(): {assertion}\n")
         self.assertFalse(self.review(task).omissions)
         for mixed in (task + "\n" + assertion, assertion + "\n" + task):
@@ -676,6 +686,18 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events[-2]["status"], "unavailable")
         self.assertEqual(review.repairs, 0)
         self.assertFalse((self.root / "probe.tmp").exists())
+
+        # An application can translate mount failures into exceptions or
+        # ordinary fallback values. Neither may create a false contradiction.
+        for fallback in ("raise RuntimeError from exc", "return -1"):
+            self.source.write_text(
+                "def size(values):\n    try: open('probe.tmp', 'w').close()\n"
+                f"    except OSError as exc: {fallback}\n    return len(values)\n"
+            )
+            review = self.review("Only edit totals.py.\nassert totals.size([1]) == 1")
+            self.assertIsNone(review.observe(1, submitting=True))
+            self.assertEqual(review.repairs, 0)
+            self.assertFalse((self.root / "probe.tmp").exists())
 
     def test_scope_and_signature_advice_do_not_mask_actual_failures(self):
         from namespace_support import require_namespace

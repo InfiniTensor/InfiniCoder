@@ -1,9 +1,13 @@
-"""Read-only, bounded execution of public examples as data."""
+"""Compare read-only evidence with a disposable, writable reproduction."""
 
 import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
-from infinicoder.execution.workspace_tools import run_process
+from infinicoder.execution.workspace_tools import Workspace, run_process
+from infinicoder.verification.verification import SNAPSHOT_IGNORE, Snapshot
 
 
 # Static runner. All proposed values travel as JSON data in a separate argv slot.
@@ -88,8 +92,39 @@ for case in json.loads(sys.argv[3]):
 """
 
 
-def check_endpoint(execution, root, endpoint, cases, deadline):
-    """Use the original CPU namespace with the project mounted read-only."""
+def behavior_checkout(root, destination, deadline):
+    """Limit speculative copies to small, ordinary source trees."""
+    remaining = 16 * 1024**2
+    entries = 2048
+    for folder, dirs, files in os.walk(root):
+        ignored = SNAPSHOT_IGNORE(folder, dirs + files)
+        dirs[:] = [d for d in dirs if d not in ignored]
+        for name in dirs + files:
+            if name in ignored:
+                continue
+            entries -= 1
+            path = Path(folder, name)
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise ValueError("unsupported repair tree")
+            remaining -= path.stat().st_size
+            if remaining < 0 or entries < 0 or time.monotonic() >= deadline:
+                raise ValueError("repair checkout exceeds budget")
+    return Snapshot(root, destination).dir
+
+
+def check_endpoint(execution, root, endpoint, cases, deadline, *, replay=False):
+    """Never grant write access to the caller's root. Replay in a fresh namespace."""
+    if not replay:
+        return _probe(execution, root, endpoint, cases, deadline, readonly=True)
+    with TemporaryDirectory() as folder:
+        expected = Workspace(root).input_revision(deadline=deadline, snapshot=True)
+        copy = behavior_checkout(root, Path(folder) / "source", deadline)
+        if Workspace(copy).input_revision(deadline=deadline) != expected:
+            return dict(status="unavailable", endpoint=endpoint, error="checkout_changed")
+        return _probe(execution, copy, endpoint, cases, deadline, readonly=False)
+
+
+def _probe(execution, root, endpoint, cases, deadline, *, readonly):
     module, name = endpoint.rsplit(".", 1)
     inputs = []
     for case in cases:
@@ -106,7 +141,8 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
     mounts = [i for i, arg in enumerate(argv) if arg == "--bind"]
     if len(mounts) != 1 or argv[mounts[0] + 1 : mounts[0] + 3] != [str(root), "/workspace"]:
         raise ValueError("unexpected CPU workspace mount")
-    argv[mounts[0]] = "--ro-bind"
+    if readonly:
+        argv[mounts[0]] = "--ro-bind"
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError

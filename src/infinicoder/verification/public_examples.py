@@ -115,7 +115,10 @@ def _public_tests(tree, entry, omissions):
         if (
             isinstance(fn, ast.FunctionDef)
             and fn.name.startswith("test_")
+            and fn.name != imports[0].partition(".")[0]
             and not fn.decorator_list
+            and fn.returns is None
+            and not getattr(fn, "type_params", ())
             and not (
                 fn.args.args
                 or fn.args.posonlyargs
@@ -177,13 +180,9 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         cases.append(case)
         origins.append(dict(source=source, line=line))
 
-    # Inline code in prose is not a replayable step. Include other calls
-    # on the same module, e.g. reset(), which can also change the result.
-    owner, _, symbol = entry.rpartition(".")
-    endpoint = re.escape(symbol)
-    if owner:
-        endpoint += "|" + re.escape(owner) + r"\s*\.\s*\w+"
-    setup_call = re.compile(rf"\b(?:{endpoint})\s*\(")
+    # A replayable suite cannot depend on code outside the extracted
+    # assertions. The name of a setup call says nothing about its effects.
+    setup_call = re.compile(r"\w\s*\(")
     files = 0
     interrupted = False
     for number, statement in _task_statements(task, omissions):

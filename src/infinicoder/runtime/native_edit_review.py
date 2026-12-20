@@ -117,20 +117,16 @@ def _source_scope(task, workspace):
         or len(_FILES.findall(task)) != len(re.findall(r"(?i)\ballowed source paths:", task))
     ):
         return None
-    for name, _, path in declarations:
-        path = _relative(path)
-        if path is None:
-            return None
-        # A bare dotted identifier can designate a Python symbol, not a file.
-        if not name and "/" not in path and re.fullmatch(r"\w+(?:\.\w+)+", path):
+    for name, quote, literal in declarations:
+        # Preserve explicit path syntax before normalization. A bare dotted
+        # identifier without a file on disk might instead name a symbol.
+        if not name and not quote and re.fullmatch(r"\w+(?:\.\w+)+", literal):
             try:
-                if not (workspace / path).is_file() and not path.endswith(
-                    (".py", ".pyi", ".c", ".cpp", ".h", ".hpp", ".cu", ".rs", ".js", ".ts")
-                ):
-                    continue
+                if not (workspace / literal).is_file():
+                    return None
             except OSError:
-                continue
-        groups.append([path])
+                return None
+        groups.append([literal])
     for raw in _FILES.findall(task):
         try:
             groups.append(json.loads(raw))
@@ -140,10 +136,10 @@ def _source_scope(task, workspace):
     # declared edit boundary when the controller chooses a repair target.
     scopes = set()
     for paths in groups:
-        if not paths or any(not isinstance(p, str) or not re.fullmatch(_FILE, p) for p in paths):
+        if not isinstance(paths, list) or not paths or any(not isinstance(p, str) for p in paths):
             return None
         normalized = frozenset(_relative(p) for p in paths)
-        if None in normalized:
+        if any(not path or not re.fullmatch(_FILE, path) for path in normalized):
             return None
         scopes.add(tuple(sorted(normalized)))
     if len(scopes) > 1:

@@ -321,7 +321,7 @@ class FileDelivery:
                 code, report = checker.probe_source(source, cutoff)
                 if time.monotonic() >= cutoff:
                     raise TimeoutError("comparison timeout")
-                result = public_report_status(code, report)
+                result = public_report_status(code, report, require_counts=True)
                 record["checks"].append(dict(source=sha256(source), status=result))
                 if result != expected:
                     return data, record

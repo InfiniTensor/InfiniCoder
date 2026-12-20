@@ -128,6 +128,16 @@ def _test_setup(root, test):
     return False
 
 
+@dataclass(frozen=True)
+class RepairEvidence:
+    """A literal failure confirmed in both environments for one submission."""
+
+    path: str
+    revision: str
+    digest: str
+    case_index: int
+
+
 class BehaviorReview:
     """Defer a plain submission only on an explicit, current contradiction."""
 
@@ -233,19 +243,20 @@ class BehaviorReview:
             finally:
                 self.trial = None
 
-    def _check(self, revision):
+    def _check(self, revision, digest):
         if not self.cases or self.checks >= 3:
             return None, None
         self.checks += 1
         deadline = min(self.deadline - 2, time.monotonic() + 6)
 
-        def probe():
+        def probe(*, replay=False):
             return check_endpoint(
                 self.request.execution_adapter,
                 self.root,
                 self.target.entry,
                 self.cases,
                 deadline,
+                replay=replay,
             )
 
         result = probe()
@@ -253,7 +264,7 @@ class BehaviorReview:
             self.events.append(dict(revision=revision, **result))
             return None, None
         if (
-            probe() != result
+            probe(replay=True) != result
             or Workspace(self.root).input_revision(deadline=deadline) != revision
         ):
             self.events.append(dict(revision=revision, status="unconfirmed"))
@@ -270,10 +281,13 @@ class BehaviorReview:
             f"Public example from {origin['source']}:{origin['line']} failed twice "
             f"at {self.target.entry}: {case}. Observed {actual}.{hint}"
         )
-        # Neither a partial suite nor an inferred metric can authorize a write.
-        if self.omissions or result.get("assertion_failed") is not True:
+        # Only this gate can promote an observation into permission to try a repair.
+        if (
+            self.omissions or result.get("assertion_failed") is not True
+            or "expect" not in self.cases[index] or not self.edit_review.permits_repair(self.target.path)
+        ):
             return message, None
-        return message, index
+        return message, RepairEvidence(self.target.path, revision, digest, index)
 
     def observe(self, call, *, submitting=False, include_advice=True):
         if not submitting or len(self.events) >= 16 or self.deadline - time.monotonic() < 10:
@@ -314,7 +328,7 @@ class BehaviorReview:
             changed = body != target.scope[0]
             outside = rest != target.scope[1]
         reason = None
-        failed_case = None
+        evidence = None
         if outside:
             reason = "Changes outside the allowed function body or to its signature."
         elif protected_changes:
@@ -330,7 +344,7 @@ class BehaviorReview:
             reason = "Restore the public signature, including keyword names and defaults."
         if self.cases:
             # Scope and signature advice cannot replace the executable check.
-            failure, failed_case = self._check(revision)
+            failure, evidence = self._check(revision, digest)
             if failure:
                 reason = failure if not reason else f"{reason} {failure}"
         self.events.append(
@@ -345,13 +359,13 @@ class BehaviorReview:
         )
         if not reason or self.repairs >= 2 or reason in self.warned:
             return None
-        if failed_case is None:
+        if evidence is None:
             self.warned.add(reason)
             self.events.append(dict(status="advisory", call=call, revision=revision, reason=reason))
             # Inspection callers can display advice. A live submission must
             # not be deferred on the strength of a heuristic alone.
             return reason if include_advice else None
-        if self.trial is not None and not self.trial.begin(revision, digest, failed_case):
+        if self.trial is not None and not self.trial.begin(evidence):
             return None
         self.warned.add(reason)
         self.repairs += 1

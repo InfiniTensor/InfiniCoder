@@ -103,9 +103,11 @@ def parse_test_summary(stdout):
     return {"format": "pytest-approx", **counts}
 
 
-def public_report_status(code, report):
+def public_report_status(code, report, *, require_counts=False):
     """Validate a structured public probe before selecting or repairing a candidate."""
     if type(code) is not int or not isinstance(report, dict):
+        return "unknown"
+    if require_counts and not {"passed", "failed"} <= report.keys():
         return "unknown"
     # Some runners echo the numeric timeout setting even for completed runs.
     if report.get("timeout") is True or any(report.get(key) for key in (
@@ -126,7 +128,7 @@ def public_report_status(code, report):
 
 def public_cases(code, report):
     """Pin both test identity and oracle across the complete search."""
-    if public_report_status(code, report) == "unknown" or report.get("skipped"):
+    if public_report_status(code, report, require_counts=True) == "unknown" or report.get("skipped"):
         raise ValueError("invalid public result")
     cases = {}
     failures = set()

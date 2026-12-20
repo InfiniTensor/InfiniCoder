@@ -3,34 +3,12 @@
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import os
 import time
 
 from infinicoder.analysis.qualified_symbols import function_scope
 from infinicoder.execution.native_delivery import EditCheckpoint, PendingEdit, source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
-from infinicoder.verification.behavior_examples import check_endpoint
-from infinicoder.verification.verification import SNAPSHOT_IGNORE, Snapshot
-
-
-def _checkout(root, destination, deadline):
-    """Limit speculative copies to small, ordinary source trees."""
-    remaining = 16 * 1024**2
-    entries = 2048
-    for folder, dirs, files in os.walk(root):
-        ignored = SNAPSHOT_IGNORE(folder, dirs + files)
-        dirs[:] = [d for d in dirs if d not in ignored]
-        for name in dirs + files:
-            if name in ignored:
-                continue
-            entries -= 1
-            path = Path(folder, name)
-            if path.is_symlink() or not (path.is_file() or path.is_dir()):
-                raise ValueError("unsupported repair tree")
-            remaining -= path.stat().st_size
-            if remaining < 0 or entries < 0 or time.monotonic() >= deadline:
-                raise ValueError("repair checkout exceeds budget")
-    return Snapshot(root, destination).dir
+from infinicoder.verification.behavior_examples import behavior_checkout, check_endpoint
 
 
 class RepairTrial(ExitStack):
@@ -49,16 +27,12 @@ class RepairTrial(ExitStack):
         remaining = self.review.request.transport_adapter.remaining_physical_calls()
         return remaining <= self.floor or self.agent.n_calls >= self.stop_at
 
-    def begin(self, evidence, digest, failed_case):
+    def begin(self, evidence):
         if self.draft is not None:
             return not self.exhausted()
         review = self.review
         target = review.target
-        if review.omissions or not 0 <= failed_case < len(review.cases):
-            return False
-        if "expect" not in review.cases[failed_case]:
-            return False
-        if not review.edit_review.permits_repair(target.path):
+        if target.path != evidence.path or not review.edit_review.permits_repair(target.path):
             return False
         request = review.request
         transport = request.transport_adapter
@@ -71,13 +45,13 @@ class RepairTrial(ExitStack):
         state = Path(review.request.state_dir).resolve()
         folder = self.enter_context(TemporaryDirectory(dir=state, prefix="repair-"))
         self.folder = Path(folder)
-        draft = _checkout(self.original.root, self.folder / "source", deadline)
+        draft = behavior_checkout(self.original.root, self.folder / "source", deadline)
         revision = self.original.input_revision(deadline=deadline)
         self.checkout_revision = self.original.input_revision(deadline=deadline, snapshot=True)
         if (
-            revision != evidence
+            revision != evidence.revision
             or Workspace(draft).input_revision(deadline=deadline) != self.checkout_revision
-            or sha256(source_bytes(draft, target.path)) != digest
+            or sha256(source_bytes(draft, target.path)) != evidence.digest
             or target.changed_forwarders(draft)
             or time.monotonic() >= deadline
         ):
@@ -92,7 +66,7 @@ class RepairTrial(ExitStack):
                 max_physical_calls=limit,
             )
         )
-        self.checkpoint = EditCheckpoint(draft, target.path, digest)
+        self.checkpoint = EditCheckpoint(draft, target.path, evidence.digest)
         self.enter_context(self.agent.env.bind_repair(draft, self.checkpoint))
         for obj, attr in (
             (review, "root"),
@@ -105,11 +79,11 @@ class RepairTrial(ExitStack):
                 setattr(obj, attr, draft)
         self.draft = draft
         self.revision = revision
-        self.digest = digest
+        self.digest = evidence.digest
         review.events.append(
             dict(
-                status="repair_isolated", revision=revision, before=digest,
-                call_limit=limit, failed_case=failed_case,
+                status="repair_isolated", revision=revision, before=evidence.digest,
+                call_limit=limit, failed_case=evidence.case_index,
             )
         )
         return True
@@ -135,7 +109,7 @@ class RepairTrial(ExitStack):
         if self.original.input_revision(deadline=deadline) != self.revision:
             return dict(status="repair_discarded", reason="source_changed")
         # Never validate against edited tests, altered imports or draft-only helpers.
-        clean = _checkout(self.original.root, self.folder / "verify", deadline)
+        clean = behavior_checkout(self.original.root, self.folder / "verify", deadline)
         overlay = Workspace(clean, [target.path], preserve_mode=True)
         if overlay.input_revision(deadline=deadline) != self.checkout_revision:
             return dict(status="repair_discarded", reason="stale_checkout")
@@ -147,9 +121,9 @@ class RepairTrial(ExitStack):
                 return dict(status="repair_discarded", reason="scope")
         if target.changed_forwarders(clean):
             return dict(status="repair_discarded", reason="forwarder_changed")
-        for _ in range(2):
+        for replay in (False, True):
             result = check_endpoint(
-                review.request.execution_adapter, clean, target.entry, review.cases, deadline
+                review.request.execution_adapter, clean, target.entry, review.cases, deadline, replay=replay
             )
             if result["status"] != "matched":
                 return dict(status="repair_discarded", reason=result["status"])

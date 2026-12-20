@@ -450,9 +450,13 @@ def function_scope(raw, name):
         raise ValueError("not a function")
     # AST statements omit comments and start after any decorators. Locate
     # the suite separator in tokens, retaining the exact signature bytes.
-    lines = raw.splitlines(keepends=True)
+    # Token columns and AST offsets refer to decoded text. Work in that
+    # coordinate system and bind the original encoding prefix separately.
+    text = raw.decode("utf-8-sig")
+    encoding_prefix = raw[:len(raw) - len(text.encode())]
+    lines = text.encode().splitlines(keepends=True)
     depth = 0
-    for token in tokenize.tokenize(io.BytesIO(raw).readline):
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.start[0] < current.lineno or token.type != tokenize.OP:
             continue
         if token.string in "([{":
@@ -466,7 +470,7 @@ def function_scope(raw, name):
                 current.returns.end_lineno, current.returns.end_col_offset
             ):
                 continue
-            prefix = b"".join(lines[:row - 1]) + lines[row - 1][:offset]
+            prefix = encoding_prefix + b"".join(lines[:row - 1]) + lines[row - 1][:offset]
             break
     else:
         raise ValueError("missing suite separator")
