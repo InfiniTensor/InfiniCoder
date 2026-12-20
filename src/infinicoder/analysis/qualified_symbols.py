@@ -430,3 +430,25 @@ def resolve(index, name, follow_forwarders=False):
 def anchors(index, query):
     names = list(dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", query)))[:12]
     return [resolve(index, name, follow_forwarders=True) for name in names]
+
+
+def function_scope(raw, name):
+    """Fingerprint a Python body and preserve source outside it, including comments."""
+    current = ast.parse(raw)
+    for component in name.split("."):
+        matches = [
+            n for n in current.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and n.name == component
+        ]
+        if len(matches) != 1:
+            raise ValueError("ambiguous scope")
+        current = matches[0]
+    if isinstance(current, ast.ClassDef):
+        raise ValueError("not a function")
+    first = current.body[0]
+    lines = raw.splitlines(keepends=True)
+    prefix = b"".join(lines[:first.lineno - 1]) + lines[first.lineno - 1][:first.col_offset]
+    suffix = lines[current.end_lineno - 1][current.end_col_offset:] + b"".join(lines[current.end_lineno:])
+    body = ast.dump(ast.Module(body=current.body, type_ignores=[]))
+    return hashlib.sha256(body.encode()).hexdigest(), hashlib.sha256(prefix.rstrip() + b"\0" + suffix).hexdigest()

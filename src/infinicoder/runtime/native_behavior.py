@@ -1,6 +1,5 @@
 """Bounded development feedback for an unambiguous public Python edit."""
 
-import ast
 import json
 import re
 import time
@@ -9,7 +8,7 @@ from dataclasses import dataclass
 from inspect import Parameter, Signature
 from pathlib import Path
 
-from infinicoder.analysis.qualified_symbols import forwarding_chain, public_signature
+from infinicoder.analysis.qualified_symbols import forwarding_chain, function_scope, public_signature
 from infinicoder.execution.native_cpu import CpuExecution
 from infinicoder.execution.native_delivery import source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
@@ -58,31 +57,11 @@ class BehaviorTarget:
             raw = source_bytes(root, path)
             if path == self.path:
                 # The implementation body shares the forwarding module.
-                if _function_scope(raw, self.chain[-1][1])[1] != self.shared_module:
+                if function_scope(raw, self.chain[-1][1])[1] != self.shared_module:
                     changed.append(path)
             elif sha256(raw) != digest:
                 changed.append(path)
         return changed
-
-
-def _function_scope(raw, name):
-    """Separate the named body from its signature and the rest of the module."""
-    tree = current = ast.parse(raw)
-    for component in name.split("."):
-        matches = [
-            n
-            for n in current.body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and n.name == component
-        ]
-        if len(matches) != 1:
-            raise ValueError("ambiguous scope")
-        current = matches[0]
-    if isinstance(current, ast.ClassDef):
-        raise ValueError("not a function")
-    body = ast.dump(ast.Module(body=current.body, type_ignores=[]))
-    current.body = []
-    return sha256(body.encode()), sha256(ast.dump(tree).encode())
 
 
 def locate_target(review, task):
@@ -93,19 +72,19 @@ def locate_target(review, task):
             raise TimeoutError
         return source_bytes(review.workspace, path)
 
-    if len(task) > 4000:
+    if len(task) > 4000 or review.ambiguous_scope:
         return None
     try:
         scoped = None
-        if len(review.sources) == 1:
-            path = review.sources[0]
-            match = re.search(r"(?i)allowed scope:\s*([\w.]+) in\s+" + re.escape(path), task)
-            if match and path.endswith(".py"):
-                raw = read(path)
-                name = match[1]
-                scoped = BehaviorTarget(
-                    ((path, name, sha256(raw)),), None, _function_scope(raw, name)
-                )
+        if review.function:
+            path, = review.sources
+            name = review.function
+            if not path.endswith(".py"):
+                return None
+            raw = read(path)
+            scoped = BehaviorTarget(
+                ((path, name, sha256(raw)),), None, function_scope(raw, name)
+            )
         entries = list(review.entries)
         if review.sources or review.directories:
             # A literal assertion can name the entry even without a separate
@@ -133,11 +112,22 @@ def locate_target(review, task):
                 chain, entry, scope=scoped.scope if scoped else None,
                 signature=public_signature(chain, read),
                 preserve_signature=review.preserve_interfaces,
-                shared_module=_function_scope(read(path), name)[1] if shared else None,
+                shared_module=function_scope(read(path), name)[1] if shared else None,
             )
         return scoped
     except (ValueError, SyntaxError, OSError, RecursionError, StopIteration):
         return None
+
+
+def _test_setup(root, test):
+    for parent in Path(test).parents:
+        folder = Path(root) / parent
+        initializer = folder / "__init__.py"
+        if (folder / "conftest.py").exists() or (
+            initializer.exists() and initializer.stat().st_size
+        ):
+            return True
+    return False
 
 
 class BehaviorReview:
@@ -159,10 +149,7 @@ class BehaviorReview:
 
             def read(path):
                 data = source_bytes(request.workspace, path)
-                if any(
-                    (Path(request.workspace) / parent / "conftest.py").exists()
-                    for parent in Path(path).parents
-                ):
+                if _test_setup(request.workspace, path):
                     bound.omissions.add("external_test_setup")
                 return data
 
@@ -309,7 +296,11 @@ class BehaviorReview:
         else:
             if not self.cases and not self.protected.intersection(wrappers):
                 return None
-            if any(sha256(source_bytes(root, path)) != h for path, h in self.hashes.items()):
+            if any(
+                sha256(source_bytes(root, path)) != h
+                or (_test_setup(root, path) and "external_test_setup" not in self.omissions)
+                for path, h in self.hashes.items()
+            ):
                 self.events.append(dict(status="stale", call=call))
                 return None
             revision = Workspace(root).revision(deadline=min(self.deadline, time.monotonic() + 1))
@@ -318,7 +309,7 @@ class BehaviorReview:
         self.last = revision
         outside = False
         if target.scope:
-            body, rest = _function_scope(raw, target.chain[-1][1])
+            body, rest = function_scope(raw, target.chain[-1][1])
             changed = body != target.scope[0]
             outside = rest != target.scope[1]
         reason = None

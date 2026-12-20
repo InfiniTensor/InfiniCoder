@@ -86,12 +86,22 @@ def _public_tests(tree, entry, omissions):
     module, _, symbol = entry.rpartition(".")
     imports = []
     for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and not node.level and node.module == module:
-            imports.extend(a.asname or symbol for a in node.names if a.name == symbol)
-        elif isinstance(node, ast.Import):
-            imports.extend(
-                (a.asname or module) + "." + symbol for a in node.names if a.name == module
-            )
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            # The probe imports just the endpoint. Even an unused second
+            # import can initialize application state or shadow a builtin.
+            for alias in node.names:
+                binding = alias.asname or alias.name.split(".")[0]
+                if binding == "iter":
+                    omissions.add("shadowed_builtin")
+                if isinstance(node, ast.Import) and alias.name == module:
+                    imports.append((alias.asname or module) + "." + symbol)
+                elif (
+                    isinstance(node, ast.ImportFrom) and not node.level
+                    and node.module == module and alias.name == symbol
+                ):
+                    imports.append(alias.asname or symbol)
+                else:
+                    omissions.add("external_test_setup")
         elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
             continue
         elif not isinstance(node, ast.FunctionDef):
@@ -128,7 +138,10 @@ def _task_statements(task, omissions):
     lines = task.splitlines(keepends=True)
     start = 0
     try:
-        for token in tokenize.generate_tokens(io.StringIO(task).readline):
+        # Tokenize only to group lines. Parse the original text below so
+        # punctuation in English prose cannot swallow the next assertion.
+        layout = re.sub(r"(?<=[A-Za-z])'(?=[A-Za-z])", "_", task)
+        for token in tokenize.generate_tokens(io.StringIO(layout).readline):
             end = token.end[0]
             if token.type == tokenize.NL and end == start + 1:
                 if not token.line.strip() or token.line.lstrip().startswith("#"):
@@ -206,6 +219,8 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         if not match:
             omissions.add("unsupported_test_path")
             continue
+        if files or cases:
+            omissions.add("multiple_test_scopes")
         files += 1
         if files > 2:
             omissions.add("file_limit")

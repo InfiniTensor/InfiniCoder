@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import os
 import time
 
+from infinicoder.analysis.qualified_symbols import function_scope
 from infinicoder.execution.native_delivery import EditCheckpoint, PendingEdit, source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
 from infinicoder.verification.behavior_examples import check_endpoint
@@ -141,9 +142,7 @@ class RepairTrial(ExitStack):
         overlay.replace_source(target.path, self.digest, data, deadline=deadline)
         compile(data, target.path, "exec", dont_inherit=True)
         if target.scope:
-            from infinicoder.runtime.native_behavior import _function_scope
-
-            body, rest = _function_scope(data, target.chain[-1][1])
+            body, rest = function_scope(data, target.chain[-1][1])
             if body == target.scope[0] or rest != target.scope[1]:
                 return dict(status="repair_discarded", reason="scope")
         if target.changed_forwarders(clean):

@@ -124,7 +124,9 @@ class BehaviorReviewTests(unittest.TestCase):
     def test_named_forwarder_is_checked_at_the_public_entry(self):
         self.api.write_text("from totals import size as inner\ndef size(xs): return inner(xs)\n")
         before = self.api.read_bytes()
-        review = self.review("Allowed scope: size in layout.py.\nassert layout.size([1]) == 1")
+        review = self.review(
+            "Only edit layout.py. Allowed scope: size in layout.py.\nassert layout.size([1]) == 1"
+        )
         self.assertEqual(review.target.path, "layout.py")
         self.assertEqual(len(review.cases), 1)
         with self.isolated(review) as (review, env):
@@ -610,6 +612,12 @@ class BehaviorReviewTests(unittest.TestCase):
         review = self.review("Fix totals.size. Preserve interfaces.\nPublic tests: tests/test_size.py")
         self.assertTrue(review.omissions)
         path.write_text(f"import totals\ndef test_a(): {assertion}\n")
+        task = "Fix totals.size. Preserve interfaces.\nPublic tests: tests/test_size.py"
+        for setup in ("import initial_state", "from totals import size as iter"):
+            path.write_text(f"import totals\n{setup}\ndef test_a(): {assertion}\n")
+            self.assertTrue(self.review(task).omissions)
+        path.write_text(f"import totals\ndef test_a(): {assertion}\n")
+        self.assertFalse(self.review(task).omissions)
         path.with_name("conftest.py").write_text("import totals\n")
         review = self.review("Fix totals.size. Preserve interfaces.\nPublic tests: tests/test_size.py")
         self.assertIn("external_test_setup", review.omissions)

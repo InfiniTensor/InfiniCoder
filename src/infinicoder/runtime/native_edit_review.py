@@ -28,7 +28,7 @@ _INSTALL = re.compile(
 _FILE = r"[\w/-]+(?:\.[\w-]+)+"
 _ONLY = re.compile(
     rf"(?:^|[.!?]\s+|\n)(?:only (?:edit|modify|change)|(?:edit|modify|change) only|"
-    rf"allowed scope:\s*[\w.]+ in)\s+({_FILE})(?=\.?(?:\s*$|\s*\n)|\.\s)",
+    rf"allowed scope:\s*([\w.]+) in)\s+({_FILE})(?=\.?(?:\s*$|\s*\n)|\.\s)",
     re.IGNORECASE,
 )
 _FILES = re.compile(r"(?im)(?:^|[.!?]\s+)allowed source paths:\s*(\[[^\]\n]{1,2048}\])")
@@ -95,9 +95,17 @@ def write_target(command):
 def _source_scope(task, workspace):
     """Accept explicit, unambiguous file declarations only as task guidance."""
     groups = []
-    for path in _ONLY.findall(task):
+    declarations = _ONLY.findall(task)
+    functions = [name for name, _ in declarations if name]
+    if (
+        len(set(functions)) > 1
+        or len(functions) != len(re.findall(r"(?i)\ballowed scope:", task))
+        or len(_FILES.findall(task)) != len(re.findall(r"(?i)\ballowed source paths:", task))
+    ):
+        return None
+    for name, path in declarations:
         # A bare dotted identifier can designate a Python symbol, not a file.
-        if "/" not in path and re.fullmatch(r"\w+(?:\.\w+)+", path):
+        if not name and "/" not in path and re.fullmatch(r"\w+(?:\.\w+)+", path):
             try:
                 if not (workspace / path).is_file() and not path.endswith(
                     (".py", ".pyi", ".c", ".cpp", ".h", ".hpp", ".cu", ".rs", ".js", ".ts")
@@ -110,14 +118,20 @@ def _source_scope(task, workspace):
         try:
             groups.append(json.loads(raw))
         except ValueError:
-            return ()
-    if len(groups) != 1 or not groups[0]:
-        return ()
-    paths = groups[0]
-    if any(not isinstance(p, str) or not re.fullmatch(_FILE, p) for p in paths):
-        return ()
-    normalized = tuple(_relative(p) for p in paths)
-    return normalized if all(normalized) else ()
+            return None
+    # Absence is unrestricted guidance. Ambiguity must never broaden a
+    # declared edit boundary when the controller chooses a repair target.
+    scopes = set()
+    for paths in groups:
+        if not paths or any(not isinstance(p, str) or not re.fullmatch(_FILE, p) for p in paths):
+            return None
+        normalized = frozenset(_relative(p) for p in paths)
+        if None in normalized:
+            return None
+        scopes.add(tuple(sorted(normalized)))
+    if len(scopes) > 1:
+        return None
+    return next(iter(scopes), ()), functions[0] if functions else None
 
 
 @dataclass(frozen=True)
@@ -136,7 +150,9 @@ class NativeEditReview:
         self.workspace = workspace
         self.deadline = deadline
         self.directories = tuple(spec.allowed_paths)
-        self.sources = () if self.directories else _source_scope(spec.task, workspace)
+        scope = _source_scope(spec.task, workspace)
+        self.ambiguous_scope = scope is None
+        self.sources, self.function = scope or ((), None)
         self.protected = {_relative(a or b) for a, b in _PROTECTED.findall(spec.task)}
         self.protected.discard(None)
         self.artifacts = tuple(spec.required_artifacts)
