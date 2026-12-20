@@ -14,8 +14,10 @@ import shutil
 import sys
 from pathlib import Path
 
+# The run directory is outside the workspace. Names used by the runtime
+# (including SQLite databases and their journals) can be real project inputs.
 SNAPSHOT_IGNORE = shutil.ignore_patterns(
-    ".git", "__pycache__", "*.pyc", ".infinicoder", ".pytest_cache", "state.sqlite*"
+    ".git", "__pycache__", "*.pyc", ".infinicoder", ".pytest_cache"
 )
 
 _PYTEST_SUMMARY = re.compile(

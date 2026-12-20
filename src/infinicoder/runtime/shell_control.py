@@ -1,4 +1,4 @@
-"""Conservative shell *syntax* classification for read-only diagnostics.
+"""Conservative shell syntax checks for diagnostics and isolated edits.
 
 This never executes or rewrites a command. Foreground syntax does not prove
 that an external program cannot fork, or authorize stopping an agent task.
@@ -31,6 +31,24 @@ _COMPOUND = frozenset(
     )
 )
 _SHELLS = frozenset(("sh", "bash", "dash", "zsh", "ksh", "fish"))
+_VALUE = re.compile(r"\$\{[A-Za-z_]\w*\}|\$\(\([0-9 \t+*/%<>&|^~!-]+\)\)")
+_HERE = re.compile(
+    r"""<<[ \t]*(['"]?)([A-Za-z_]\w*)\1[ \t]*(?:>>?[ \t]*[\w./-]+[ \t]*)?\n"""
+)
+
+
+def _literal_document_end(command, start):
+    """Skip only a complete, non-executable here-document, never later commands."""
+    header = _HERE.match(command, start)
+    if not header:
+        return None
+    end = re.compile(r"^" + re.escape(header[2]) + r"$", re.M).search(command, header.end())
+    if not end:
+        return None
+    body = command[header.end():end.start()]
+    if not header[1] and any(c in body for c in ("$", "`", "\\\n")):
+        return None
+    return end.end()
 
 
 def classify_shell_control(command):
@@ -41,7 +59,19 @@ def classify_shell_control(command):
     and explicit nested shell executors are deliberately unsupported. This is
     an opportunity filter, not a shell validator or a process safety boundary.
     """
+    return _classify(command, guarded=False)
 
+
+def checked_shell_command(command):
+    """Require a foreground command whose producer status Bash can propagate.
+
+    Allow simple data expansions in guarded edits. Unknown syntax anywhere in
+    the command cannot serve as proof that a writer completed successfully.
+    """
+    return _classify(command, guarded=True)["status"] == "foreground_syntax"
+
+
+def _classify(command, *, guarded):
     def result(status, reason, position=None, operator=None):
         return dict(status=status, reason=reason, position=position, operator=operator)
 
@@ -84,6 +114,14 @@ def classify_shell_control(command):
                 word.append(command[i + 1])
             i += 2
             continue
+        if guarded and c == "$":
+            value = _VALUE.match(command, i)
+            if value:
+                if word_start is None:
+                    word_start = i
+                word.append(value[0])
+                i = value.end()
+                continue
         if c == "`" or (c == "$" and command[i : i + 2] in ("$(", "${", "$'", '$"')):
             return result("unknown", "unsupported_substitution", i, command[i : i + 2])
         if quote == '"':
@@ -104,6 +142,12 @@ def classify_shell_control(command):
             end = command.find("\n", i)
             i = len(command) if end < 0 else end
             continue
+        if guarded and command.startswith("<<", i):
+            end = _literal_document_end(command, i)
+            if end is not None:
+                finish_word()
+                i = end
+                continue
         if c in "(){}" or command.startswith("<<", i):
             return result("unknown", "unsupported_compound_or_heredoc", i, command[i : i + 2])
         if c.isspace():
@@ -124,6 +168,8 @@ def classify_shell_control(command):
                 ),
                 c,
             )
+            if guarded and operator in ("||", "&&"):
+                return result("unknown", "conditional_exit_status", i, operator)
             if operator == "&" and background is None:
                 background = i
             if operator in ("&", "&&", "||", "|", "|&", ";"):
@@ -138,9 +184,8 @@ def classify_shell_control(command):
         return result("unknown", "unclosed_quote", quote_start, quote)
     finish_word()
     for value, position, first in words:
-        # Conservatively reject explicit shell executor words even after
-        # wrappers such as env/timeout. Literal arguments can also be unknown;
-        # no command is blocked or modified because of that uncertainty.
+        if guarded and first and value in ("!", "set", "shopt", "exec"):
+            return result("unknown", "unverified_exit_status", position, value)
         if value.rsplit("/", 1)[-1] in _SHELLS or value in ("eval", "source"):
             return result("unknown", "unsupported_shell_executor_word", position, value)
         if first and (value in _COMPOUND or value in (".", "trap")):

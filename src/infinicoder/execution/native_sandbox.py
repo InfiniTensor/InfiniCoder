@@ -5,7 +5,7 @@ fresh, task-private persistent scratch mount and a shared command time limit.
 It does not mount a verifier, change networking or export scratch as source.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -13,6 +13,7 @@ from pathlib import Path
 import time
 
 from infinicoder.runtime.agent_execution import UnsupportedCore
+from infinicoder.runtime.shell_control import checked_shell_command
 from infinicoder.execution.workspace_tools import run_process
 
 
@@ -43,20 +44,6 @@ PERSISTENT_SANDBOX_NOTICE = (
     "Ordinary commands remain CPU-only and limited to the smaller of1800 seconds and remaining task time. "
     "Original task scope, interfaces and shorter public-check deadlines still apply."
 )
-
-
-def _unobserved_producer(command):
-    """Bash pipefail does not include command or process substitutions."""
-    from infinicoder.runtime.shell_control import classify_shell_control
-
-    syntax = classify_shell_control(command)
-    pos = syntax["position"]
-    if syntax["reason"] == "unsupported_substitution":
-        return syntax["operator"].startswith(("$(", "`"))
-    return (
-        syntax["reason"] == "unsupported_compound_or_heredoc"
-        and pos > 0 and command[pos - 1 : pos + 1] in ("<(", ">(")
-    )
 
 
 class NativeSandboxExecution:
@@ -355,11 +342,11 @@ class NativeSandboxExecution:
                 # producer failure when a write can become a checkpoint.
                 checkpoint = inner.repair_checkpoint or inner.delivery_checkpoint
                 guarded = checkpoint is not None
-                if guarded and _unobserved_producer(action.get("command", "")):
+                if guarded and not checked_shell_command(action.get("command", "")):
                     return dict(
-                        output="Run the generator separately or use a pipeline so its exit status is checked.",
+                        output="Use separate foreground commands, checked pipelines or a quoted here-document.",
                         returncode=2,
-                        exception_info="unverified shell substitution",
+                        exception_info="unverified shell command",
                     )
                 options = ["-e", "-o", "pipefail"] if guarded else []
                 command = ["/bin/bash", *options, "-c", action.get("command", "")]
@@ -457,13 +444,14 @@ class NativeSandboxExecution:
                 try:
                     # Launch only the validated sandbox argv, without a host shell.
                     started_ns = time.time_ns()
-                    process = run_process(
-                        self.command_argv(argv),
-                        cwd=str(workspace),
-                        timeout=limit,
-                        env=inner.config.env,
-                        max_output=64 * 1024 * 1024,
-                    )
+                    with checkpoint.watch_retry() if guarded else nullcontext():
+                        process = run_process(
+                            self.command_argv(argv),
+                            cwd=str(workspace),
+                            timeout=limit,
+                            env=inner.config.env,
+                            max_output=64 * 1024 * 1024,
+                        )
                     result = dict(
                         output=process.output,
                         returncode=process.exit_code,

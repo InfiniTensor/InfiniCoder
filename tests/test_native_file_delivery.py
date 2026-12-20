@@ -109,20 +109,16 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaises(UnsupportedCore):
             validate_runtime_request(replace(request, delivery_path=None, draft_factory=Mock()), object())
 
-    def test_read_cannot_certify_partial_bytes(self):
-        self.delivery.observe({}, dict(returncode=-1, exception_info="timeout"))
-        self.delivery.observe({}, dict(returncode=0))
-        with self.assertRaisesRegex(ValueError, "completed edit"):
-            self.delivery.verify()
-        self.check.verify.assert_not_called()
-        self.assertEqual(self.source.read_bytes(), b"old")
-
     def test_failed_writes_stay_unpublishable_after_a_successful_read(self):
         draft = self.delivery.draft.workspace / "api.py"
-        for code in (1, 124, 143):
-            with self.subTest(code=code):
-                draft.write_text(f"partial {code}")
-                self.delivery.observe({}, dict(returncode=code))
+        for result in (
+            dict(returncode=1), dict(returncode=124), dict(returncode=143),
+            dict(returncode=-1, exception_info="timeout"),
+            dict(returncode=125, output_limit_exceeded=True),
+        ):
+            with self.subTest(result=result):
+                draft.write_text(f"partial {result['returncode']}")
+                self.delivery.observe({}, result)
                 self.delivery.observe({}, dict(returncode=0))
                 with self.assertRaisesRegex(ValueError, "completed edit"):
                     self.delivery.verify()
@@ -151,13 +147,6 @@ class DeliveryTests(unittest.TestCase):
         _, receipt = self.delivery.verify(recovery="coding_deadline")
         self.assertTrue(receipt["published"])
         self.assertEqual(self.source.read_bytes(), b"new")
-
-    def test_resource_kill_cannot_be_cleared_by_submission(self):
-        self.delivery.observe({}, dict(returncode=125, output_limit_exceeded=True))
-        self.delivery.observe({}, dict(returncode=0))
-        with self.assertRaisesRegex(ValueError, "completed edit"):
-            self.delivery.verify()
-        self.check.verify.assert_not_called()
 
     def test_unobserved_changes_cannot_be_delivered_on_normal_exit(self):
         self.delivery.observe({}, dict(returncode=0))
@@ -362,7 +351,9 @@ class DeliveryTests(unittest.TestCase):
 
     def test_checkout_comparison_respects_worktree_metadata_and_internal_links(self):
         (self.workspace / ".git").write_text("gitdir: ../repo/.git/worktrees/project\n")
-        (self.workspace / "state.sqlite-wal").write_bytes(b"state")
+        (self.workspace / "data").mkdir()
+        business = self.workspace / "data/state.sqlite"
+        business.write_bytes(b"business input")
         if sys.platform == "linux":
             (self.workspace / "alias.py").symlink_to(self.source)
         delivery = FileDelivery(
@@ -370,7 +361,15 @@ class DeliveryTests(unittest.TestCase):
         )
         (delivery.draft.workspace / "api.py").write_bytes(b"new")
         delivery.observe({}, dict(returncode=0))
-        self.check.verify.return_value = FinalAcceptance(True, "external")
+
+        def verify(request):
+            self.assertFalse((request.workspace / ".git").exists())
+            self.assertEqual(
+                (request.workspace / "data/state.sqlite").read_bytes(), business.read_bytes()
+            )
+            return FinalAcceptance(True, "external")
+
+        self.check.verify.side_effect = verify
         result, receipt = delivery.verify()
         self.assertTrue(result.passed and receipt["published"])
         self.assertEqual(self.source.read_bytes(), b"new")

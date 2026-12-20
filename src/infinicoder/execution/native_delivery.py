@@ -1,13 +1,13 @@
 """Separate exploratory writes from one explicitly declared source deliverable."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-import os
 from pathlib import Path
-import stat
 from tempfile import TemporaryDirectory
 import time
 
 from infinicoder.execution.workspace_tools import Workspace, sha256
+from infinicoder.execution.write_evidence import file_identity, record_outputs, watch_failed_files
 from infinicoder.runtime.agent_execution import (
     FinalAcceptance,
     UnsupportedCore,
@@ -30,15 +30,18 @@ def source_bytes(root, path):
 
 
 class EditCheckpoint:
-    """Bind publication to the action that last changed the target bytes."""
+    """Certify a successful write, not every file with the same content."""
 
     def __init__(self, root, path, original):
         self.root = root
         self.path = path
         self.original = self.seen = original
+        self._identity = file_identity((Path(root) / path).stat())
         self._certified = original
         self._available = True
-        self._failed_outputs = set()
+        self._failed_outputs = {}
+        self._read_failures = set()
+        self._rewritten = set()
 
     def record_failed_outputs(self, scratch, started_ns, deadline):
         """A later mv/cp is not proof that a failed generator finished.
@@ -49,32 +52,8 @@ class EditCheckpoint:
         """
         if self._failed_outputs is None:
             return
-        remaining = 16 * 1024**2
-        cutoff = min(deadline, time.monotonic() + 2)
-
-        def fail(error):
-            raise error
-
         try:
-            for root in (self.root, scratch):
-                for folder, _, names in os.walk(root, onerror=fail):
-                    if time.monotonic() >= cutoff:
-                        raise TimeoutError
-                    for name in names:
-                        path = Path(folder, name)
-                        info = path.lstat()
-                        if time.monotonic() >= cutoff:
-                            raise TimeoutError
-                        # Allow for filesystem timestamp granularity.
-                        if (
-                            not stat.S_ISREG(info.st_mode) or info.st_size > 1_000_000
-                            or info.st_ctime_ns < started_ns - 10_000_000
-                        ):
-                            continue
-                        remaining -= info.st_size
-                        if remaining < 0 or len(self._failed_outputs) >= 4096:
-                            raise ValueError("too many staged outputs")
-                        self._failed_outputs.add(sha256(path.read_bytes()))
+            record_outputs(self._failed_outputs, (self.root, scratch), started_ns, deadline)
         except (OSError, ValueError):
             self._failed_outputs = None
 
@@ -86,17 +65,40 @@ class EditCheckpoint:
     def completed(self):
         return self._certified if self._available else None
 
+    @contextmanager
+    def watch_retry(self):
+        """Observe reads and actual rewrites of failed files during one Linux action.
+
+        File events follow renames. A timestamp change alone is not a write,
+        and copying then removing the input must not erase the read evidence.
+        """
+        self._read_failures.clear()
+        self._rewritten.clear()
+        if not self._failed_outputs:
+            yield
+            return
+        with watch_failed_files(self._failed_outputs) as evidence:
+            yield
+        self._read_failures, self._rewritten = evidence
+
+    def _can_certify(self, identity, digest):
+        if not self.provenance_complete or digest in self._read_failures:
+            return False
+        return (identity, digest) not in self._failed_outputs.values()
+
     def accept_repair(self, change):
-        if self.completed is not None and change["before"] == self.completed:
-            if (
-                self.provenance_complete and change["after"] not in self._failed_outputs
-                and Path(change["path"]) == Path(self.path)
-            ):
-                self._certified = self.seen = change["after"]
+        if (
+            self.completed is not None and change["before"] == self.completed
+            and Path(change["path"]) == Path(self.path)
+        ):
+            self.observe({"returncode": 0})
+            if self.completed != change["after"]:
+                self._certified = None
 
     def observe(self, output):
         try:
             data = source_bytes(self.root, self.path)
+            identity = file_identity((Path(self.root) / self.path).stat())
         except (OSError, ValueError, UnsupportedCore):
             # A temporary move hides the checkpoint. Keep the provenance of
             # the last readable bytes, including a previously failed write.
@@ -104,20 +106,25 @@ class EditCheckpoint:
             return None
         self._available = True
         digest = sha256(data)
+        code = output.get("returncode")
+        success = (
+            type(code) is int and code == 0 and not output.get("exception_info")
+            and not output.get("timed_out") and not output.get("output_limit_exceeded")
+        )
+        if success and self._rewritten and self.provenance_complete:
+            self._failed_outputs = {
+                path: item for path, item in self._failed_outputs.items()
+                if item[0] not in self._rewritten or item[1] in self._read_failures
+            }
         # A read can neither invalidate a good edit nor certify a partial write.
-        if digest != self.seen:
+        if digest != self.seen or identity != self._identity or identity in self._rewritten:
             self.seen = digest
-            code = output.get("returncode")
-            failed = (
-                output.get("exception_info")
-                or output.get("timed_out")
-                or output.get("output_limit_exceeded")
-                or type(code) is not int
-                or code != 0
-                or self._failed_outputs is None
-                or digest in self._failed_outputs
-            )
+            self._identity = identity
+            failed = not success or not self._can_certify(identity, digest)
             self._certified = None if failed else digest
+            if failed and self.provenance_complete:
+                self._failed_outputs[Path(self.root) / self.path] = (identity, digest)
+        self._rewritten.clear()
         return data if self.completed and digest != self.original else None
 
     def matches(self, data):

@@ -435,47 +435,45 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
         self.assertEqual(self.source.read_bytes(), before)
 
-    def test_failed_subprocess_cannot_publish_a_passing_repair(self):
+    def test_only_completed_generations_can_supply_a_repair(self):
         before = self.source.read_bytes()
         with self.isolated() as (review, env):
-            result = env.execute({
-                "command": "echo 'def size(values): return 1' > totals.py; "
-                "python -c 'raise ValueError()'"
-            })
-            self.assertEqual(result["returncode"], 1)
-            env.execute({"command": "cat totals.py"})
-        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+            def run(command):
+                return env.execute({"command": command})["returncode"]
+
+            checkpoint = review.trial.checkpoint
+            producer = """python -c "print('def size(values): return 1'); exit(7)" """
+            for command in (
+                "echo 'def size(values): return 0+1' > totals.py; python -c 'raise ValueError()'",
+                producer + "| cat > totals.py; true",
+                producer + "> totals.tmp",
+            ):
+                self.assertNotEqual(run(command), 0)
+                self.assertEqual(run("cat totals.py"), 0)
+                self.assertIsNone(checkpoint.completed)
+            self.assertEqual(run("mv totals.tmp totals.py"), 0)
+            self.assertIsNone(checkpoint.completed)
+            self.assertEqual(run("echo 'def size(values): return 1' > totals.py"), 0)
+            self.assertIsNotNone(checkpoint.completed)
+        self.assertIsNotNone(review.pending)
         self.assertEqual(self.source.read_bytes(), before)
 
-    def test_failed_pipeline_producer_invalidates_the_repair(self):
-        before = self.source.read_bytes()
-        with self.isolated() as (review, env):
-            result = env.execute({
-                "command": "(echo 'def size(values): return 1'; exit 7) | cat > totals.py; true"
-            })
-            self.assertEqual(result["returncode"], 7)
-        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
-        self.assertEqual(self.source.read_bytes(), before)
-
-    def test_installing_an_interrupted_generator_output_cannot_certify_it(self):
-        with self.isolated() as (review, env):
-            failed = env.execute({
-                "command": "echo 'def size(values): return 1' > totals.tmp; false"
-            })
-            self.assertNotEqual(failed["returncode"], 0)
-            self.assertEqual(env.execute({"command": "mv totals.tmp totals.py"})["returncode"], 0)
-        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
-        self.assertIsNone(review.pending)
-
-    def test_unobserved_process_substitution_cannot_supply_a_repair(self):
+    def test_guarded_commands_distinguish_data_from_unchecked_producers(self):
         with self.isolated() as (review, env):
             for command in (
                 "cat <(echo 'def size(values): return 1'; exit 7) > totals.py",
-                "printf '%s' \"$(echo 'def size(values): return 1'; exit 7)\" > totals.py",
+                'out=totals.py; printf %s "$(false)" > "${out}"',
+                "cat > totals.py <<EOF\n$(false)\nEOF",
             ):
                 result = env.execute({"command": command})
-                self.assertEqual(result["exception_info"], "unverified shell substitution")
-        self.assertIsNone(review.pending)
+                self.assertNotEqual(result["returncode"], 0)
+                self.assertEqual((review.root / "totals.py").read_bytes(), self.source.read_bytes())
+            result = env.execute({"command": (
+                "out=totals.py; cat > \"${out}\" <<'PY'\n"
+                "def size(values): return len(values)  # $(literal)\nPY\necho $((2+1))"
+            )})
+            self.assertEqual(result["output"].strip(), "3")
+        self.assertIsNotNone(review.pending)
 
     def test_spool_limit_aborts_an_otherwise_passing_repair(self):
         from functools import partial
@@ -594,6 +592,7 @@ class BehaviorReviewTests(unittest.TestCase):
     def test_stateful_examples_require_complete_setup_and_stable_bindings(self):
         assertion = "assert totals.size([]) == 1"
         for body in (
+            f"totals.reset(\n    1\n)\n{assertion}",
             f"{assertion}\ntotals.reset()\n{assertion}",
             f"for _ in range(2):\n    {assertion}\n{assertion}",
         ):

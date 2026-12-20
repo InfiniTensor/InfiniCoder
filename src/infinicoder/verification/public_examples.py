@@ -1,8 +1,10 @@
 """Freeze literal public examples before the first edit. Never execute a test file."""
 
 import ast
+import io
 import json
 import re
+import tokenize
 
 from infinicoder.execution.workspace_tools import sha256
 
@@ -121,6 +123,26 @@ def _public_tests(tree, entry, omissions):
             omissions.add("unsupported_test_body")
 
 
+def _task_statements(task, omissions):
+    """Keep Python continuations together, including setup between prose and assertions."""
+    lines = task.splitlines(keepends=True)
+    start = 0
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(task).readline):
+            end = token.end[0]
+            if token.type == tokenize.NL and end == start + 1:
+                if not token.line.strip() or token.line.lstrip().startswith("#"):
+                    start = end
+            if token.type != tokenize.NEWLINE:
+                continue
+            yield start + 1, "".join(lines[start:end])
+            start = end
+    except (tokenize.TokenError, IndentationError):
+        omissions.add("incomplete_statement")
+    if "".join(lines[start:]).strip():
+        omissions.add("incomplete_statement")
+
+
 def public_examples(task, entry, parameters, read, *, signature=None, omissions=None):
     """Use explicit task assertions and tests designated by a public tests line."""
     cases = []
@@ -142,32 +164,32 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         origins.append(dict(source=source, line=line))
 
     files = 0
-    previous_assertion = None
-    for number, raw_line in enumerate(task.splitlines(), 1):
-        text = raw_line.strip()
+    interrupted = False
+    for number, statement in _task_statements(task, omissions):
+        text = statement.strip()
+        if not text or text.startswith("#"):
+            continue
         if re.match(r"assert\b", text):
-            if raw_line[:1].isspace():
+            if statement[:1].isspace():
                 omissions.add("nested_assertion")
-            if previous_assertion is not None and number > previous_assertion + 1:
+            if interrupted:
                 # Skipping intervening setup, calls or separate example blocks
                 # would invent a new stateful test sequence.
                 omissions.add("interrupted_sequence")
-            previous_assertion = number
             statements = ast.parse(text).body
             if len(statements) == 1:
                 add(statements[0], entry, "task", number)
             else:
                 omissions.add("compound_assertion")
             continue
-        if not text or text.startswith("#"):
-            if previous_assertion == number - 1:
-                previous_assertion = number
-            continue
+        interrupted = bool(cases)
         # Setup/teardown surrounding the assertions is not executable evidence.
         # Never evaluate arbitrary code from a task description.
         try:
             statements = ast.parse(text).body
         except SyntaxError:
+            if "\n" in text:
+                omissions.add("incomplete_statement")
             statements = ()
         if re.match(
             r"(?:async\s+)?(?:for|while|if|elif|else|try|except|with|def|class|match|case)\b.*:", text
