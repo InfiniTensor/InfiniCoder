@@ -45,7 +45,7 @@ def _argument(node, slot, case):
 
 
 def _example(node, entry, parameters, signature=None):
-    if not isinstance(node, ast.Assert):
+    if not isinstance(node, ast.Assert) or node.msg is not None:
         return None
     expr = node.test
     if (
@@ -73,7 +73,11 @@ def _example(node, entry, parameters, signature=None):
                 return None
         if kwargs:
             case["kwargs"] = kwargs
-        if len(json.dumps(case, allow_nan=False)) <= 1024:
+        # A case is evidence only if it survives both the probe transport
+        # and the UTF-8 event log without a change of value.
+        wire = json.dumps(case, allow_nan=False)
+        if len(wire) <= 1024 and json.loads(wire) == case:
+            json.dumps(case, ensure_ascii=False).encode("utf-8")
             return case
     except (ValueError, TypeError, OverflowError):
         pass
@@ -148,6 +152,8 @@ def _task_statements(task, omissions):
             source = iter(lines[start:])
             try:
                 for token in tokenize.generate_tokens(lambda: next(source, "")):
+                    if token.type == tokenize.COMMENT:
+                        omissions.add("unverified_instruction")
                     if token.type == tokenize.ERRORTOKEN and not token.string.isspace():
                         break
                     if token.type == tokenize.NEWLINE:

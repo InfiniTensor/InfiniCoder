@@ -45,7 +45,7 @@ _PROTECTED = re.compile(
     re.IGNORECASE,
 )
 _DENY_PATH = re.compile(_DENY + r"[`'\"]?[\w./-]+\.\w+", re.IGNORECASE)
-_TEST_EXCLUSION = re.compile(_DENY + r"(?:the )?tests\b", re.IGNORECASE)
+_TEST_EXCLUSION = re.compile(_DENY + r"(?:the )?tests(?=\.?\s*$|\.\s)", re.I | re.M)
 _PRESERVE = re.compile(
     r"(?:^|[.!?;。！？；\n])\s*(?:please[ \t]+)?"
     r"(?:(?:keep|preserve|do not (?:modify|change|alter))[ \t]+"
@@ -214,8 +214,8 @@ class NativeEditReview:
         file = PurePosixPath(path)
         return self.protect_tests and (
             any(part in ("test", "tests") for part in file.parts)
-            or file.stem.startswith("test") or file.stem.endswith("_test")
-            or file.name == "conftest.py"
+            or file.stem.startswith("test_") or file.stem.endswith("_test")
+            or file.name in ("test.py", "tests.py", "conftest.py")
         )
 
     def permits_repair(self, path):

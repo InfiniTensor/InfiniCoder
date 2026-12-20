@@ -426,7 +426,10 @@ class Workspace:
             if manifest is not None:
                 manifest[rel] = value
 
-        for folder, dirs, files in os.walk(self.root, followlinks=False):
+        def scan_failed(error):
+            raise error
+
+        for folder, dirs, files in os.walk(self.root, followlinks=False, onerror=scan_failed if modes else None):
             if snapshot:
                 omit = SNAPSHOT_IGNORE(folder, dirs + files)
                 dirs[:] = [d for d in dirs if d not in omit]
