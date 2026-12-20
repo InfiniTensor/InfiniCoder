@@ -97,6 +97,9 @@ def _public_tests(tree, entry, omissions):
             return
     if len(imports) != 1:
         return
+    # Separate tests can have independent fixture lifetimes or shadow names.
+    if sum(isinstance(node, ast.FunctionDef) for node in tree.body) > 1:
+        omissions.add("multiple_test_scopes")
     for fn in tree.body:
         if (
             isinstance(fn, ast.FunctionDef)
@@ -113,9 +116,8 @@ def _public_tests(tree, entry, omissions):
         ):
             for node in fn.body:
                 yield node, imports[0]
-        elif isinstance(fn, ast.FunctionDef) and fn.name.startswith("test"):
-            # pytest.raises, fixtures and other executable test bodies may
-            # contain no Assert nodes at all.
+        elif isinstance(fn, ast.FunctionDef):
+            # Setup hooks, fixtures and exception tests may have no Assert nodes.
             omissions.add("unsupported_test_body")
 
 
@@ -140,15 +142,40 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         origins.append(dict(source=source, line=line))
 
     files = 0
-    for number, text in enumerate(task.splitlines(), 1):
-        text = text.strip()
+    previous_assertion = None
+    for number, raw_line in enumerate(task.splitlines(), 1):
+        text = raw_line.strip()
         if re.match(r"assert\b", text):
+            if raw_line[:1].isspace():
+                omissions.add("nested_assertion")
+            if previous_assertion is not None and number > previous_assertion + 1:
+                # Skipping intervening setup, calls or separate example blocks
+                # would invent a new stateful test sequence.
+                omissions.add("interrupted_sequence")
+            previous_assertion = number
             statements = ast.parse(text).body
             if len(statements) == 1:
                 add(statements[0], entry, "task", number)
             else:
                 omissions.add("compound_assertion")
             continue
+        if not text or text.startswith("#"):
+            if previous_assertion == number - 1:
+                previous_assertion = number
+            continue
+        # Setup/teardown surrounding the assertions is not executable evidence.
+        # Never evaluate arbitrary code from a task description.
+        try:
+            statements = ast.parse(text).body
+        except SyntaxError:
+            statements = ()
+        if re.match(
+            r"(?:async\s+)?(?:for|while|if|elif|else|try|except|with|def|class|match|case)\b.*:", text
+        ) or any(
+            not isinstance(stmt, ast.Expr) or any(isinstance(n, ast.Call) for n in ast.walk(stmt))
+            for stmt in statements
+        ):
+            omissions.add("unsupported_test_statement")
         if re.search(r"\b(?:assert|raises|assertRaises)\b", text):
             omissions.add("unsupported_test_statement")
         if not re.match(r"Public tests?\s*:", text, re.I):

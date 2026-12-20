@@ -384,7 +384,17 @@ class Workspace:
                 os.unlink(temp)
         return {"path": str(p.relative_to(self.root)), "before": actual, "after": sha256(encoded)}
 
-    def revision(self, excluded_paths=(), *, deadline=None):
+    def revision(self, excluded_paths=(), *, deadline=None, snapshot=False, manifest=None):
+        """Hash the live tree or its projection under Snapshot's copy rules."""
+        if snapshot:
+            from infinicoder.verification.verification import SNAPSHOT_IGNORE
+
+        def link_value(path):
+            raw = os.readlink(path)
+            if not snapshot:
+                return raw
+            return os.path.relpath(os.path.abspath(path.parent / raw), path.parent)
+
         def check_time():
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("workspace revision deadline exceeded")
@@ -393,7 +403,18 @@ class Workspace:
         ignored = {".git", ".infinicoder", "__pycache__", ".pytest_cache"}
         excluded = tuple(p.rstrip("/") for p in excluded_paths)
         hashes = []
+
+        def record(path, value):
+            rel = path.relative_to(self.root).as_posix()
+            hashes.append(rel + ":" + value)
+            if manifest is not None:
+                manifest[rel] = value
+
         for folder, dirs, files in os.walk(self.root, followlinks=False):
+            if snapshot:
+                omit = SNAPSHOT_IGNORE(folder, dirs + files)
+                dirs[:] = [d for d in dirs if d not in omit]
+                files = [f for f in files if f not in omit]
             links = []
             regular = []
             for name in dirs:
@@ -412,7 +433,7 @@ class Workspace:
             for name in sorted(links):
                 check_time()
                 path = Path(folder, name)
-                hashes.append(path.relative_to(self.root).as_posix() + ":link:" + os.readlink(path))
+                record(path, "link:" + link_value(path))
             for name in sorted(files):
                 check_time()
                 path = Path(folder, name)
@@ -424,16 +445,16 @@ class Workspace:
                 ):
                     continue
                 if path.is_symlink():
-                    hashes.append(rel + ":link:" + os.readlink(path))
+                    record(path, "link:" + link_value(path))
                     continue
                 # Stream all files (including non-source) without a file count cutoff.
-                if deadline is not None and not path.is_file():
-                    raise ValueError("bounded revision requires regular files")
+                if not path.is_file():
+                    raise ValueError("workspace revision requires regular files")
                 h = hashlib.sha256()
                 with path.open("rb") as f:
                     for chunk in iter(lambda: f.read(1024 * 1024), b""):
                         check_time()
                         h.update(chunk)
-                hashes.append(path.relative_to(self.root).as_posix() + ":" + h.hexdigest())
+                record(path, h.hexdigest())
         check_time()
         return sha256("\n".join(hashes).encode())

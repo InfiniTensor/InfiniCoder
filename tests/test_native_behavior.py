@@ -53,7 +53,8 @@ class BehaviorReviewTests(unittest.TestCase):
 
     def test_negation_does_not_create_a_fresh_list_requirement(self):
         for wording in (
-            "Do not return a new list.", "Never return a new list.", "Return a new list if requested."
+            "Do not return a new list.", "Never return a new list.", "Return a new list if requested.",
+            "Return a new list, except for empty input.", "Return a new list with values if needed.",
         ):
             review = self.review(
                 "Only edit totals.py. Sort in place. " + wording + "\nassert totals.size([2,1]) == [1,2]"
@@ -292,10 +293,18 @@ class BehaviorReviewTests(unittest.TestCase):
         submit = reply("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")
         repair = reply("echo 'def size(values): return len(values)' > totals.py; touch scratch")
         final = self.root.parent / "final.py"
-        final.write_text("import layout\nassert layout.size([3, 4]) == 2\nprint('1 passed')\n")
+        check = "import layout\nassert layout.size([3, 4]) == 2\nprint('1 passed')\n"
         task = TaskSpec("Fix layout.size. Preserve interfaces.\nassert layout.size([1]) == 1")
         overfit = reply("echo 'def size(values): return 1' > totals.py")
-        for mode, proposal in (("baseline", repair), ("reject", overfit), ("accept", repair)):
+        for mode, proposal in (
+            ("baseline", repair), ("reject", overfit), ("regenerate", overfit),
+            ("forwarder", overfit), ("accept", repair)
+        ):
+            setup = "open('build.log', 'w').close()\n"
+            if mode in ("regenerate", "forwarder"):
+                path = "layout.py" if mode == "forwarder" else "totals.py"
+                setup += f"with open('{path}', 'w') as f: f.write('def size(x): return len(x)')\n"
+            final.write_text(setup + check)
             enhanced = mode != "baseline"
             before = self.source.read_bytes()
             with self.subTest(mode=mode), patch(
@@ -448,6 +457,26 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
         self.assertEqual(self.source.read_bytes(), before)
 
+    def test_installing_an_interrupted_generator_output_cannot_certify_it(self):
+        with self.isolated() as (review, env):
+            failed = env.execute({
+                "command": "echo 'def size(values): return 1' > totals.tmp; false"
+            })
+            self.assertNotEqual(failed["returncode"], 0)
+            self.assertEqual(env.execute({"command": "mv totals.tmp totals.py"})["returncode"], 0)
+        self.assertEqual(review.events[-1]["reason"], "incomplete_edit")
+        self.assertIsNone(review.pending)
+
+    def test_unobserved_process_substitution_cannot_supply_a_repair(self):
+        with self.isolated() as (review, env):
+            for command in (
+                "cat <(echo 'def size(values): return 1'; exit 7) > totals.py",
+                "printf '%s' \"$(echo 'def size(values): return 1'; exit 7)\" > totals.py",
+            ):
+                result = env.execute({"command": command})
+                self.assertEqual(result["exception_info"], "unverified shell substitution")
+        self.assertIsNone(review.pending)
+
     def test_spool_limit_aborts_an_otherwise_passing_repair(self):
         from functools import partial
         from infinicoder.execution.workspace_tools import run_process
@@ -562,6 +591,39 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIn("unsupported_test_body", review.omissions)
         self.assertEqual(len(review.cases), 1)
 
+    def test_stateful_examples_require_complete_setup_and_stable_bindings(self):
+        assertion = "assert totals.size([]) == 1"
+        for body in (
+            f"{assertion}\ntotals.reset()\n{assertion}",
+            f"for _ in range(2):\n    {assertion}\n{assertion}",
+        ):
+            self.assertTrue(self.review("Only edit totals.py.\n" + body).omissions)
+        path = self.root / "tests/test_size.py"
+        path.parent.mkdir()
+        path.write_text(
+            "import totals\ndef setup_function(): totals.reset()\n"
+            f"def test_a(): {assertion}\ndef test_b(): {assertion}\n"
+        )
+        review = self.review("Fix totals.size. Preserve interfaces.\nPublic tests: tests/test_size.py")
+        self.assertTrue(review.omissions)
+        path.write_text(f"import totals\ndef test_a(): {assertion}\n")
+        path.with_name("conftest.py").write_text("import totals\n")
+        review = self.review("Fix totals.size. Preserve interfaces.\nPublic tests: tests/test_size.py")
+        self.assertIn("external_test_setup", review.omissions)
+
+    def test_a_rebound_endpoint_cannot_certify_later_examples(self):
+        from namespace_support import require_namespace
+
+        require_namespace()
+        self.source.write_text(
+            "def size(values):\n    global size\n    size = lambda xs: 2\n    return 1\n"
+        )
+        review = self.review(
+            "Only edit totals.py.\nassert totals.size([]) == 1\nassert totals.size([]) == 2"
+        )
+        self.assertIsNone(review.observe(1, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "unavailable")
+
     def test_read_only_mount_failure_invalidates_the_entire_probe(self):
         from namespace_support import require_namespace
 
@@ -616,6 +678,22 @@ class BehaviorReviewTests(unittest.TestCase):
         ):
             self.assertIsNone(review.observe(1, submitting=True))
         self.assertIn("unconfirmed", [x["status"] for x in review.events])
+
+    def test_confirmation_requires_the_same_occurrence(self):
+        review = self.review("Only edit totals.py." + "\nassert totals.size([]) == 1" * 2)
+        outputs = [
+            json.dumps(dict(matched=True)),
+            json.dumps(dict(matched=False, actual={"expect": 0}, assertion_failed=True)),
+        ]
+        with patch(
+            "infinicoder.verification.behavior_examples.run_process",
+            side_effect=[
+                SimpleNamespace(output="\n".join(rows), exit_code=0, timed_out=False, truncated=False)
+                for rows in (outputs, outputs[::-1])
+            ],
+        ), patch.object(review.request.execution_adapter, "program", "/usr/bin/bwrap"):
+            self.assertIsNone(review.observe(1, submitting=True))
+        self.assertEqual(review.events[-2]["status"], "unconfirmed")
 
     def test_current_public_example_is_rechecked_after_repair(self):
         from namespace_support import require_namespace

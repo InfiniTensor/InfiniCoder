@@ -45,6 +45,20 @@ PERSISTENT_SANDBOX_NOTICE = (
 )
 
 
+def _unobserved_producer(command):
+    """Bash pipefail does not include command or process substitutions."""
+    from infinicoder.runtime.shell_control import classify_shell_control
+
+    syntax = classify_shell_control(command)
+    pos = syntax["position"]
+    if syntax["reason"] == "unsupported_substitution":
+        return syntax["operator"].startswith(("$(", "`"))
+    return (
+        syntax["reason"] == "unsupported_compound_or_heredoc"
+        and pos > 0 and command[pos - 1 : pos + 1] in ("<(", ">(")
+    )
+
+
 class NativeSandboxExecution:
     identity = "native_sandbox_v1_scratch_1800_remaining"
     command_limit = 1800
@@ -128,7 +142,7 @@ class NativeSandboxExecution:
             candidate_branch = None
             behavior_plan_evidence = None
             repair_checkpoint = None
-            guarded_delivery = False
+            delivery_checkpoint = None
 
             @contextmanager
             def bind_repair(inner, draft, checkpoint):
@@ -339,7 +353,14 @@ class NativeSandboxExecution:
                     raise UnsupportedCore("native sandbox cwd is the bound candidate workspace")
                 # A later successful command must not hide an unhandled
                 # producer failure when a write can become a checkpoint.
-                guarded = inner.guarded_delivery or inner.repair_checkpoint is not None
+                checkpoint = inner.repair_checkpoint or inner.delivery_checkpoint
+                guarded = checkpoint is not None
+                if guarded and _unobserved_producer(action.get("command", "")):
+                    return dict(
+                        output="Run the generator separately or use a pipeline so its exit status is checked.",
+                        returncode=2,
+                        exception_info="unverified shell substitution",
+                    )
                 options = ["-e", "-o", "pipefail"] if guarded else []
                 command = ["/bin/bash", *options, "-c", action.get("command", "")]
                 argv = list(builder(workspace, command))
@@ -435,6 +456,7 @@ class NativeSandboxExecution:
                     )
                 try:
                     # Launch only the validated sandbox argv, without a host shell.
+                    started_ns = time.time_ns()
                     process = run_process(
                         self.command_argv(argv),
                         cwd=str(workspace),
@@ -450,6 +472,14 @@ class NativeSandboxExecution:
                     if process.output_limit_exceeded:
                         result.update(output_limit_exceeded=True, exception_info="output limit exceeded")
                         record["output_limit_exceeded"] = True
+                    if guarded and (process.exit_code != 0 or result["exception_info"]):
+                        checkpoint.record_failed_outputs(active_scratch, started_ns, deadline)
+                        if not checkpoint.provenance_complete:
+                            record["failed_output_scan"] = "incomplete"
+                            result["output"] += (
+                                "\nCannot certify further edits because the failed output scan "
+                                "could not finish. The last unchanged checkpoint remains eligible."
+                            )
                     if inner.repair_checkpoint is not None:
                         inner.repair_checkpoint.observe(result)
                     record.update(

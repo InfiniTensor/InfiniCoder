@@ -1,7 +1,10 @@
 """Separate exploratory writes from one explicitly declared source deliverable."""
 
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
 import time
 
 from infinicoder.execution.workspace_tools import Workspace, sha256
@@ -35,6 +38,49 @@ class EditCheckpoint:
         self.original = self.seen = original
         self._certified = original
         self._available = True
+        self._failed_outputs = set()
+
+    def record_failed_outputs(self, scratch, started_ns, deadline):
+        """A later mv/cp is not proof that a failed generator finished.
+
+        Inspect recent ordinary files only, after the sandbox has stopped.
+        If the scan cannot finish, retain the last certified edit but don't
+        authorize new bytes of unknown provenance.
+        """
+        if self._failed_outputs is None:
+            return
+        remaining = 16 * 1024**2
+        cutoff = min(deadline, time.monotonic() + 2)
+
+        def fail(error):
+            raise error
+
+        try:
+            for root in (self.root, scratch):
+                for folder, _, names in os.walk(root, onerror=fail):
+                    if time.monotonic() >= cutoff:
+                        raise TimeoutError
+                    for name in names:
+                        path = Path(folder, name)
+                        info = path.lstat()
+                        if time.monotonic() >= cutoff:
+                            raise TimeoutError
+                        # Allow for filesystem timestamp granularity.
+                        if (
+                            not stat.S_ISREG(info.st_mode) or info.st_size > 1_000_000
+                            or info.st_ctime_ns < started_ns - 10_000_000
+                        ):
+                            continue
+                        remaining -= info.st_size
+                        if remaining < 0 or len(self._failed_outputs) >= 4096:
+                            raise ValueError("too many staged outputs")
+                        self._failed_outputs.add(sha256(path.read_bytes()))
+        except (OSError, ValueError):
+            self._failed_outputs = None
+
+    @property
+    def provenance_complete(self):
+        return self._failed_outputs is not None
 
     @property
     def completed(self):
@@ -42,7 +88,10 @@ class EditCheckpoint:
 
     def accept_repair(self, change):
         if self.completed is not None and change["before"] == self.completed:
-            if Path(change["path"]) == Path(self.path):
+            if (
+                self.provenance_complete and change["after"] not in self._failed_outputs
+                and Path(change["path"]) == Path(self.path)
+            ):
                 self._certified = self.seen = change["after"]
 
     def observe(self, output):
@@ -65,6 +114,8 @@ class EditCheckpoint:
                 or output.get("output_limit_exceeded")
                 or type(code) is not int
                 or code != 0
+                or self._failed_outputs is None
+                or digest in self._failed_outputs
             )
             self._certified = None if failed else digest
         return data if self.completed and digest != self.original else None
@@ -83,8 +134,6 @@ class PendingEdit:
     data: bytes
 
     def verify(self, request, directory, deadline_at):
-        from infinicoder.execution.native_cpu import ScriptAcceptance
-
         deadline = deadline_at()
         origin = Workspace(request.workspace, [self.path], preserve_mode=True)
 
@@ -96,9 +145,22 @@ class PendingEdit:
                 raise ValueError("workspace changed during isolated execution")
 
         check_origin()
+        with TemporaryDirectory(dir=directory, prefix="accept-") as folder:
+            final = self._check_overlay(request, origin, Path(folder) / "source", deadline)
+        # Release the checkout before committing. No cleanup failure may turn a
+        # successful replacement into a reported rejection.
+        deadline = min(deadline, deadline_at())
+        check_origin()
+        if final.passed and sha256(self.data) != self.before:
+            origin.replace_source(self.path, self.before, self.data, deadline=deadline)
+        return final
+
+    def _check_overlay(self, request, origin, directory, deadline):
+        from infinicoder.execution.native_cpu import ScriptAcceptance
+
         clean = Snapshot(request.workspace, directory)
         target = Workspace(clean.dir, [self.path], preserve_mode=True)
-        if target.revision(deadline=deadline) != self.revision:
+        if target.revision(deadline=deadline) != origin.revision(deadline=deadline, snapshot=True):
             raise ValueError("workspace changed during checkout")
         changed = sha256(self.data) != self.before
         if changed:
@@ -106,19 +168,17 @@ class PendingEdit:
         revision = target.revision(deadline=deadline)
         checker = request.acceptance_adapter
         kwargs = {"deadline": deadline} if isinstance(checker, ScriptAcceptance) else {}
+        if getattr(type(checker), "verify", None) is ScriptAcceptance.verify:
+            kwargs["pending_path"] = self.path
+            kwargs["pending_revision"] = revision
         final = checker.verify(replace(request, workspace=clean.dir), **kwargs)
         if not isinstance(final, FinalAcceptance) or type(final.passed) is not bool:
             raise TypeError("independent final verdict required")
-        # The owner may shorten the remaining budget during verification.
-        deadline = min(deadline, deadline_at())
         if (
             target.revision(deadline=deadline) != revision
             or source_bytes(clean.dir, self.path) != self.data
         ):
             raise ValueError("delivery changed during verification")
-        check_origin()
-        if final.passed and changed:
-            origin.replace_source(self.path, self.before, self.data, deadline=deadline)
         return final
 
 
@@ -245,7 +305,7 @@ class FileDelivery:
         data, comparison = self._select(data)
         digest = sha256(self.before)
         pending = PendingEdit(self.path, self.revision, digest, data)
-        final = pending.verify(self.request, self.directory / "delivery", lambda: self.deadline)
+        final = pending.verify(self.request, self.directory, lambda: self.deadline)
         return final, dict(
             path=self.path,
             before=digest,

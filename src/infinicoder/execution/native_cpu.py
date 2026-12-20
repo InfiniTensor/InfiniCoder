@@ -11,7 +11,7 @@ import time
 from infinicoder.runtime.agent_execution import UnsupportedCore, NativeTaskBinding, FinalAcceptance
 from infinicoder.execution.native_sandbox import NativeSandboxExecution
 from infinicoder.verification.verification import Snapshot, parse_test_summary, outcome_acceptable
-from infinicoder.execution.workspace_tools import run_process
+from infinicoder.execution.workspace_tools import Workspace, run_process
 
 
 def cpu_mounts(runtime):
@@ -237,7 +237,7 @@ class ScriptAcceptance:
             request.spec.task, "verbatim_task;caller_final_script_is_not_public_test"
         )
 
-    def verify(self, request, *, deadline=None):
+    def verify(self, request, *, deadline=None, pending_path=None, pending_revision=None):
         started = time.monotonic()
         state = Path(request.state_dir)
         frozen = state / "caller-final-check.py"
@@ -246,7 +246,9 @@ class ScriptAcceptance:
         folder = state / "independent-final"
         folder.mkdir(exist_ok=False)
         snapshot = Snapshot(request.workspace, folder / "workspace")
-        before = snapshot.revision()
+        tree = Workspace(snapshot.dir)
+        inputs = {} if pending_path is not None else None
+        before = tree.revision(deadline=deadline, manifest=inputs)
         command = [
             "python",
             "-B",
@@ -254,6 +256,15 @@ class ScriptAcceptance:
             "import runpy,sys;sys.path.insert(0,'/workspace');runpy.run_path('/tmp/ic-final-check.py',run_name='__main__')",
         ]
         argv = self.execution.builder(snapshot.dir, command)
+        if pending_path is not None:
+            # This is the actual test tree, one copy beyond the staged overlay.
+            # Keep the deliverable immutable while allowing unrelated build output.
+            if before != pending_revision or pending_path not in inputs:
+                raise ValueError("final checkout differs from the pending revision")
+            target = tree.path(pending_path)
+            argv[-len(command) : -len(command)] = [
+                "--ro-bind", str(target), "/workspace/" + pending_path
+            ]
         argv[-len(command) : -len(command)] = ["--ro-bind", str(frozen), "/tmp/ic-final-check.py"]
         remaining = self.timeout - (time.monotonic() - started)
         if deadline is not None:
@@ -266,7 +277,13 @@ class ScriptAcceptance:
         if summary.get("format") == "exit-code-only":
             acceptable = False
             reason = "trusted check must report nonzero structured test counts"
-        missing = [p for p in request.spec.required_artifacts if not (snapshot.dir / p).is_file()]
+        deliverable = Path(request.workspace) if pending_path is not None else snapshot.dir
+        missing = [p for p in request.spec.required_artifacts if not (deliverable / p).is_file()]
+        outputs = {} if inputs is not None else None
+        after = tree.revision(deadline=deadline, manifest=outputs)
+        if inputs is not None and not inputs.items() <= outputs.items():
+            acceptable = False
+            reason = "independent check modified or removed a staged input"
         passed = (
             result.exit_code == 0
             and not result.timed_out
@@ -281,7 +298,8 @@ class ScriptAcceptance:
                     passed=passed,
                     check_sha256=hashlib.sha256(self.raw).hexdigest(),
                     source_revision_before=before,
-                    source_revision_after=snapshot.revision(),
+                    source_revision_after=after,
+                    protected_source=pending_path,
                     identity_scope="snapshot content;external runtime dependencies separately identified by CPU profile",
                     summary=summary,
                     reason=reason,

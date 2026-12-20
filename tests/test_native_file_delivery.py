@@ -359,3 +359,18 @@ class DeliveryTests(unittest.TestCase):
             self.delivery.verify()
         self.assertEqual(self.source.read_bytes(), b"old")
         self.assertEqual((self.workspace / "test_user.py").read_bytes(), b"edit")
+
+    def test_checkout_comparison_respects_worktree_metadata_and_internal_links(self):
+        (self.workspace / ".git").write_text("gitdir: ../repo/.git/worktrees/project\n")
+        (self.workspace / "state.sqlite-wal").write_bytes(b"state")
+        if sys.platform == "linux":
+            (self.workspace / "alias.py").symlink_to(self.source)
+        delivery = FileDelivery(
+            self.delivery.request, self.workspace.parent / "second", time.monotonic() + 30
+        )
+        (delivery.draft.workspace / "api.py").write_bytes(b"new")
+        delivery.observe({}, dict(returncode=0))
+        self.check.verify.return_value = FinalAcceptance(True, "external")
+        result, receipt = delivery.verify()
+        self.assertTrue(result.passed and receipt["published"])
+        self.assertEqual(self.source.read_bytes(), b"new")

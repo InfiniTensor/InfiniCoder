@@ -72,9 +72,10 @@ class RepairTrial(ExitStack):
         self.folder = Path(folder)
         draft = _checkout(self.original.root, self.folder / "source", deadline)
         revision = self.original.revision(deadline=deadline)
+        self.checkout_revision = self.original.revision(deadline=deadline, snapshot=True)
         if (
             revision != evidence
-            or Workspace(draft).revision(deadline=deadline) != revision
+            or Workspace(draft).revision(deadline=deadline) != self.checkout_revision
             or sha256(source_bytes(draft, target.path)) != digest
             or target.changed_forwarders(draft)
             or time.monotonic() >= deadline
@@ -135,7 +136,7 @@ class RepairTrial(ExitStack):
         # Never validate against edited tests, altered imports or draft-only helpers.
         clean = _checkout(self.original.root, self.folder / "verify", deadline)
         overlay = Workspace(clean, [target.path], preserve_mode=True)
-        if overlay.revision(deadline=deadline) != self.revision:
+        if overlay.revision(deadline=deadline) != self.checkout_revision:
             return dict(status="repair_discarded", reason="stale_checkout")
         overlay.replace_source(target.path, self.digest, data, deadline=deadline)
         compile(data, target.path, "exec", dont_inherit=True)

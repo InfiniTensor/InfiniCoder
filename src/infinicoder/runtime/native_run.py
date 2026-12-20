@@ -192,8 +192,8 @@ class NativeRunCore:
                     else nullcontext()
                 )
                 with delivery, request.execution_adapter.open(request, deadline) as environment:
-                    if publication is not None and hasattr(environment, "guarded_delivery"):
-                        environment.guarded_delivery = True
+                    if publication is not None and hasattr(environment, "delivery_checkpoint"):
+                        environment.delivery_checkpoint = publication.edits
                     window = None
                     counter = getattr(request.transport_adapter, "counter", None)
                     if request.context_adapter is None and callable(counter):

@@ -26,8 +26,12 @@ def input_lists(value):
         for item in value.values():
             yield from input_lists(item)
 
-fn = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])
+module = importlib.import_module(sys.argv[1])
+fn = getattr(module, sys.argv[2])
 for case in json.loads(sys.argv[3]):
+    if getattr(module, sys.argv[2], None) is not fn:
+        print(json.dumps(dict(unavailable='endpoint_rebound')))
+        break
     args = case['args']
     kwargs = case.get('kwargs', {})
     expected = case['metrics']
@@ -121,7 +125,7 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
     if len(lines) != len(cases):
         return dict(status="unavailable", endpoint=endpoint)
     mismatch = None
-    for case, line in zip(cases, lines):
+    for index, (case, line) in enumerate(zip(cases, lines)):
         row = json.loads(line)
         if not isinstance(row, dict) or type(row.get("matched")) is not bool:
             return dict(status="unavailable", endpoint=endpoint)
@@ -130,7 +134,8 @@ def check_endpoint(execution, root, endpoint, cases, deadline):
         failed = "expect" in case and row.get("assertion_failed") is True
         if mismatch is None or (failed and not mismatch["assertion_failed"]):
             mismatch = dict(
-                status="mismatch", endpoint=endpoint, case=case, actual=row.get("actual"),
+                status="mismatch", endpoint=endpoint, case=case, case_index=index,
+                actual=row.get("actual"),
                 assertion_failed=failed,
             )
     return mismatch or dict(status="matched", endpoint=endpoint)

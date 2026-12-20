@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from inspect import Parameter, Signature
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from infinicoder.analysis.qualified_symbols import forwarding_chain, public_signature
 from infinicoder.execution.native_cpu import CpuExecution
@@ -159,7 +158,13 @@ class BehaviorReview:
         if target.parameters is not None:
 
             def read(path):
-                return source_bytes(request.workspace, path)
+                data = source_bytes(request.workspace, path)
+                if any(
+                    (Path(request.workspace) / parent / "conftest.py").exists()
+                    for parent in Path(path).parents
+                ):
+                    bound.omissions.add("external_test_setup")
+                return data
 
             try:
                 bound.cases, bound.origins, bound.hashes = public_examples(
@@ -213,8 +218,7 @@ class BehaviorReview:
         pending, self.pending = self.pending, None
         event = dict(status="repair_discarded", reason="verification_error", path=pending.path)
         try:
-            with TemporaryDirectory(dir=self.request.state_dir, prefix="accept-") as folder:
-                final = pending.verify(self.request, Path(folder) / "source", lambda: self.deadline)
+            final = pending.verify(self.request, self.request.state_dir, lambda: self.deadline)
             if final.passed:
                 event = dict(
                     status="repair_published", path=pending.path, before=pending.before,
@@ -267,7 +271,7 @@ class BehaviorReview:
         ):
             self.events.append(dict(revision=revision, status="unconfirmed"))
             return None, None
-        index = next(i for i, c in enumerate(self.cases) if c is result["case"])
+        index = result["case_index"]
         origin = self.origins[index]
         self.events.append(dict(revision=revision, source=origin, **result))
         case = json.dumps(result["case"], ensure_ascii=True)[:480]

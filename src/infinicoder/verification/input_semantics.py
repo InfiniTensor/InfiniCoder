@@ -54,6 +54,7 @@ def add_invariants(task, parameters, cases, origins, *, allow_stream=True):
                 case["mutated"] = False
             if isinstance(case["expect"], list) and re.search(
                 r"(?:^|[.;!?\n])\s*(?:(?:the function|it) )?(?:must )?returns? a new list"
+                r"(?![^.;!?\n]*\b(?:if|when|unless|except|otherwise|but)\b)"
                 r"(?=[ \t]*(?:[.;!?,\n]|$)|[ \t]+(?:containing|with|of|that|which|"
                 r"holding|consisting|including|sorted|in|without|rather than|instead of)\b)",
                 task, re.I,
