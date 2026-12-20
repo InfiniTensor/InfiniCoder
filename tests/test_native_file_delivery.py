@@ -218,8 +218,8 @@ class DeliveryTests(unittest.TestCase):
             checker,
             "probe_source",
             side_effect=[
-                (1, {"status": "failed", "failed": 2}),
-                (0, {"status": "passed", "passed": 1}),
+                (1, {"status": "failed", "failed": 2, "passed": 0}),
+                (0, {"status": "passed", "passed": 1, "failed": 0}),
             ],
         ):
             _, evidence = delivery._select(source.read_bytes())
@@ -344,6 +344,41 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse((self.workspace / "x.py").exists())
         return outcome
 
+    def test_disposable_sqlite_indexes_are_not_business_inputs(self):
+        from contextlib import closing
+        import shutil
+        import sqlite3
+        from namespace_support import require_namespace
+        from infinicoder.execution.native_cpu import CpuExecution, ScriptAcceptance
+
+        require_namespace()
+        root = self.workspace.parent
+        with closing(sqlite3.connect(root / "source.db")) as db:
+            db.executescript("pragma journal_mode=wal; create table rates(n); insert into rates values(2);")
+            for suffix in ("", "-wal"):
+                shutil.copyfile(root / ("source.db" + suffix), self.workspace / ("rates" + suffix))
+        index = self.workspace / "rates-shm"
+        index.touch()
+        state = root / "state"
+        state.mkdir()
+        script = root / "final.py"
+        script.write_text(
+            "import sqlite3\n"
+            "db = sqlite3.connect('file:rates?mode=ro', uri=True)\n"
+            "assert db.execute('select n from rates').fetchone() == (2,)\n"
+            "db.close()\nprint('1 passed')\n"
+        )
+        checker = ScriptAcceptance(script, CpuExecution(root / "scratch"))
+        request = replace(self.delivery.request, acceptance_adapter=checker)
+        deadline = time.monotonic() + 30
+        delivery = FileDelivery(request, root / "database", deadline)
+        (delivery.draft.workspace / "api.py").write_bytes(b"new")
+        delivery.observe({}, dict(returncode=0))
+        with checker.public_command(request, deadline):
+            result, receipt = delivery.verify()
+        self.assertTrue(result.passed and receipt["published"])
+        self.assertEqual(index.read_bytes(), b"")
+
     def test_dependency_change_invalidates_verdict(self):
         def concurrent(request):
             (self.workspace / "test_user.py").write_bytes(b"edit")
@@ -363,6 +398,10 @@ class DeliveryTests(unittest.TestCase):
         business.write_bytes(b"business input")
         if sys.platform == "linux":
             (self.workspace / "alias.py").symlink_to(self.source)
+            (self.workspace / "data/v1").mkdir()
+            (self.workspace / "current").symlink_to("data/v1", target_is_directory=True)
+            (self.workspace / "state.sqlite").write_bytes(b"different input")
+            (self.workspace / "config").symlink_to("current/../state.sqlite")
         delivery = FileDelivery(
             self.delivery.request, self.workspace.parent / "second", time.monotonic() + 30
         )
@@ -371,6 +410,8 @@ class DeliveryTests(unittest.TestCase):
 
         def verify(request):
             self.assertFalse((request.workspace / ".git").exists())
+            if sys.platform == "linux":
+                self.assertEqual((request.workspace / "config").read_bytes(), business.read_bytes())
             self.assertEqual(
                 (request.workspace / "data/state.sqlite").read_bytes(), business.read_bytes()
             )

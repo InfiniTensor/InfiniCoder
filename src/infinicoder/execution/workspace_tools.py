@@ -391,13 +391,10 @@ class Workspace:
     def revision(self, excluded_paths=(), *, deadline=None, snapshot=False, manifest=None, modes=False):
         """Hash the live tree or its projection under Snapshot's copy rules."""
         if snapshot:
-            from infinicoder.verification.verification import SNAPSHOT_IGNORE
+            from infinicoder.verification.verification import SNAPSHOT_IGNORE, snapshot_link
 
         def link_value(path):
-            raw = os.readlink(path)
-            if not snapshot:
-                return raw
-            return os.path.relpath(os.path.abspath(path.parent / raw), path.parent)
+            return snapshot_link(self.root, path) if snapshot else os.readlink(path)
 
         def check_time():
             if deadline is not None and time.monotonic() >= deadline:

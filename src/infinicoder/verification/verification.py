@@ -178,6 +178,19 @@ def outcome_acceptable(summary):
     return True, ""
 
 
+def snapshot_link(root, path):
+    """Preserve the kernel's component order. Only rebase an absolute internal link."""
+    raw = os.readlink(path)
+    if not Path(os.path.abspath(path.parent / raw)).is_relative_to(root):
+        raise ValueError("Workspace link traverses outside source scope: " + str(path.relative_to(root)))
+    if not os.path.isabs(raw):
+        return raw
+    # Keep any '..' following a link in the target. relpath on the whole
+    # target would incorrectly fold it before resolving the preceding link.
+    tail = Path(raw).relative_to(root)
+    return str(Path(os.path.relpath(root, path.parent)) / tail)
+
+
 class Snapshot:
     """Frozen file-set copy of a workspace for isolated verification."""
 
@@ -231,37 +244,37 @@ class Snapshot:
                             "Workspace link leaves verification scope: "
                             + str(p.relative_to(self.source))
                         )
-                    raw = os.readlink(p)
-                    lexical = Path(os.path.abspath(p.parent / raw))
-                    if not lexical.is_relative_to(self.source):
-                        raise ValueError(
-                            "Workspace link traverses outside source scope: "
-                            + str(p.relative_to(self.source))
-                        )
-                    links[p.relative_to(self.source).as_posix()] = (
-                        lexical.relative_to(self.source),
-                        p.is_dir(),
+                    links[p.relative_to(self.source)] = (
+                        snapshot_link(self.source, p), target.relative_to(self.source),
+                        p.is_dir(), p.exists(),
                     )
         if self.dir.exists():
             shutil.rmtree(self.dir, ignore_errors=True)
         self.dir.mkdir(parents=True)
         shutil.copytree(self.source, self.dir, ignore=ignored, dirs_exist_ok=True, symlinks=True)
-        for relative, (target, is_directory) in links.items():
+        for relative, (raw, _, is_directory, _) in links.items():
             p = self.dir / relative
             if not p.is_symlink():
                 raise ValueError("Workspace link changed while snapshot was copied")
-            p.unlink()
-            p.symlink_to(
-                os.path.relpath(self.dir / target, p.parent), target_is_directory=is_directory
-            )
+            if os.readlink(p) != raw:
+                p.unlink()
+                p.symlink_to(raw, target_is_directory=is_directory)
+
+        # Compare independently resolved dependencies, not two projections
+        # computed by the same path transformation.
+        root = self.dir.resolve()
         for folder, dirs, files in os.walk(self.dir, followlinks=False):
             for name in dirs + files:
                 p = Path(folder, name)
                 if p.is_symlink():
-                    if p.relative_to(
-                        self.dir
-                    ).as_posix() not in links or not p.resolve().is_relative_to(self.dir.resolve()):
+                    relative = p.relative_to(self.dir)
+                    if relative not in links:
                         raise ValueError("Snapshot contains an unverified link")
+                    _, target, _, exists = links.pop(relative)
+                    if p.resolve() != root / target or p.exists() != exists:
+                        raise ValueError(f"Snapshot changed the link target: {relative}")
+        if links:
+            raise ValueError("Workspace link missing from snapshot")
 
     def revision(self, excluded_paths=()):
         """Content hash over the snapshot (independent of live workspace)."""
