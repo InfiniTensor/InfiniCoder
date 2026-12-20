@@ -3,7 +3,9 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+import os
 import shutil
+import stat
 from tempfile import TemporaryDirectory
 import time
 
@@ -28,6 +30,30 @@ def source_bytes(root, path):
         raise UnsupportedCore("binary delivery is unsupported")
     data.decode("utf-8")
     return data
+
+
+def _validate_draft(roots, check_time):
+    """Only commit trees that the next action can back up without following links."""
+    links = {}
+    pending = list(roots)
+    while pending:
+        check_time()
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                check_time()
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode) and os.access(entry.path, os.R_OK):
+                    if info.st_nlink > 1:
+                        key = info.st_dev, info.st_ino
+                        links[key] = links.get(key, info.st_nlink) - 1
+                else:
+                    raise ValueError("draft requires readable regular files")
+    if any(links.values()):
+        raise ValueError("draft hard link leaves the writable mounts")
 
 
 class EditCheckpoint:
@@ -61,11 +87,21 @@ class EditCheckpoint:
             check_time()
             return ()
 
+        copies = {}
+
         def copy(source, destination):
             check_time()
             path = Path(source)
-            if not path.is_file() or path.stat().st_nlink != 1:
-                raise UnsupportedCore("transaction requires regular, unlinked files")
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise UnsupportedCore("transaction requires regular files")
+            if info.st_nlink > 1:
+                key = info.st_dev, info.st_ino
+                if key in copies:
+                    # Never link a backup to the live draft.
+                    os.link(copies[key], destination)
+                    return
+                copies[key] = destination
             with path.open("rb") as src, open(destination, "xb") as dst:
                 while chunk := src.read(1024 * 1024):
                     check_time()
@@ -83,7 +119,13 @@ class EditCheckpoint:
             commit = False
             try:
                 yield result
-                commit = self._success(result)
+                if self._success(result):
+                    try:
+                        _validate_draft((self.root, scratch), check_time)
+                    except (OSError, ValueError) as exc:
+                        result.update(returncode=1, exception_info=f"Unusable draft: {exc}")
+                    else:
+                        commit = True
             finally:
                 if not commit:
                     available, self._available = self._available, False

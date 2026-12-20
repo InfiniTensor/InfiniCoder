@@ -91,16 +91,20 @@ def _classify(command, *, guarded):
     word = []
     word_start = None
     command_start = True
+    redirect = False
     quote = None
     quote_start = None
     background = None
     i = 0
 
     def finish_word():
-        nonlocal word_start, command_start
+        nonlocal word_start, command_start, redirect
         if word_start is not None:
             value = "".join(word)
-            words.append((value, word_start, command_start))
+            if guarded and redirect:
+                redirect = False
+            else:
+                words.append((value, word_start, command_start))
             if not (command_start and _ASSIGNMENT.match(value)):
                 command_start = False
             word.clear()
@@ -186,6 +190,8 @@ def _classify(command, *, guarded):
                 background = i
             if operator in ("&", "&&", "||", "|", "|&", ";"):
                 command_start = True
+            elif guarded:
+                redirect = True
             i += len(operator)
             continue
         if word_start is None:
@@ -195,14 +201,32 @@ def _classify(command, *, guarded):
     if quote is not None:
         return result("unknown", "unclosed_quote", quote_start, quote)
     finish_word()
-    data_arguments = False
+    executor = None
+    find_action = False
     for value, position, first in words:
+        if guarded:
+            if first:
+                executor = None
+                find_action = False
+            elif executor == "env" and (value == "--" or _ASSIGNMENT.match(value)):
+                continue
+            elif executor == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", value):
+                executor = None
+                continue
+            first = first or executor in (None, "env")
         if guarded and first and value in ("!", "set", "shopt", "exec"):
             return result("unknown", "unverified_exit_status", position, value)
-        executor = value.rsplit("/", 1)[-1]
+        name = value.rsplit("/", 1)[-1]
         if first:
-            data_arguments = guarded and executor in _DATA_COMMANDS
-        if not data_arguments and (executor in _SHELLS or value in ("eval", "source")):
+            executor = name
+        if guarded and executor == "find":
+            if value in ("-exec", "-execdir", "-ok", "-okdir"):
+                find_action = True
+            elif find_action and value == ";":
+                # The semicolon form only sets a predicate, not find's status.
+                return result("unknown", "unverified_child_status", position, value)
+        data_arguments = guarded and executor in _DATA_COMMANDS
+        if not data_arguments and (name in _SHELLS or value in ("eval", "source")):
             return result("unknown", "unsupported_shell_executor_word", position, value)
         if first and (value in _COMPOUND or value in (".", "trap")):
             return result("unknown", "unsupported_compound_command", position, value)

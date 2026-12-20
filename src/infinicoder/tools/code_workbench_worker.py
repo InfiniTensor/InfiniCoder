@@ -192,8 +192,8 @@ class Worker:
 
     def serve(self):
         config = self.config
-        assert Path.cwd().resolve() == Path(config["scratch"]).resolve()
-        # Bind a relative name so a long original host scratch path is valid.
+        # The client mount outlives rollback of the two writable directories.
+        # A relative socket name also works with long host paths.
         address = ".ic-code.sock"
         if Path(address).exists() or Path(address).is_symlink():
             raise ValueError("fresh task socket path required")

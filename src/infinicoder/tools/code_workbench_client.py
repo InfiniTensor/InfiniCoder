@@ -6,7 +6,7 @@ import socket
 import sys
 import time
 
-SOCKET = "/tmp/task-scratch/.ic-code.sock"
+SOCKET = "/tmp/ic-code-bin/.ic-code.sock"
 MAX_REQUEST = 16384
 MAX_RESPONSE = 1024 * 1024
 

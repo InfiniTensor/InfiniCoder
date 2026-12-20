@@ -309,7 +309,9 @@ class NativeSandboxExecution:
                     or not directory.is_dir()
                     or not callable(action_environment)
                     or any(p.is_symlink() for p in (directory, *directory.parents))
-                    or {p.name for p in directory.iterdir()} != {"ic-code"}
+                    or {p.name for p in directory.iterdir()} != {"ic-code", ".ic-code.sock"}
+                    or not (directory / ".ic-code.sock").is_socket()
+                    or (directory / ".ic-code.sock").is_symlink()
                     or not (directory / "ic-code").is_file()
                     or (directory / "ic-code").is_symlink()
                 ):
@@ -463,7 +465,7 @@ class NativeSandboxExecution:
                         if process.output_limit_exceeded:
                             result.update(output_limit_exceeded=True, exception_info="output limit exceeded")
                             record["output_limit_exceeded"] = True
-                    if guarded and (process.exit_code != 0 or result["exception_info"]):
+                    if guarded and (result["returncode"] != 0 or result["exception_info"]):
                         record["rolled_back"] = True
                         result["output"] += "\nFailed action rolled back, including task scratch files."
                     record.update(
