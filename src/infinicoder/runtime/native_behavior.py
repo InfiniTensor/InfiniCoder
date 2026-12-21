@@ -25,6 +25,7 @@ class BehaviorTarget:
     signature: Signature | None = None
     shared_module: str | None = None
     preserve_signature: bool = False
+    declared_parameters: tuple[str, ...] | None = None
 
     @property
     def parameters(self):
@@ -37,9 +38,23 @@ class BehaviorTarget:
         return tuple(p.name for p in args), sum(p.default is Parameter.empty for p in args)
 
     def signature_changed(self, root):
-        if not self.preserve_signature or self.signature is None:
+        names = self.declared_parameters
+        if not self.preserve_signature and names is None:
             return False
-        return self.signature != public_signature(self.chain, lambda path: source_bytes(root, path))
+        current = public_signature(self.chain, lambda path: source_bytes(root, path))
+        if self.preserve_signature and self.signature != current:
+            return True
+        if names is None:
+            return False
+        if current is None or tuple(current.parameters)[:len(names)] != names:
+            return True
+        # Both positional and named calls must work, including on a new API.
+        try:
+            current.bind(*names)
+            current.bind(**dict.fromkeys(names))
+        except TypeError:
+            return True
+        return False
 
     @property
     def path(self):
@@ -106,6 +121,7 @@ def locate_target(review, task):
                 chain, entry, scope=scoped.scope if scoped else None,
                 signature=public_signature(chain, read),
                 preserve_signature=review.preserve_interfaces,
+                declared_parameters=review.contract.parameters.get(entry),
                 shared_module=function_scope(read(path), name)[1] if shared else None,
             )
         return scoped if scoped and review.permits_repair(scoped.path) else None
@@ -346,7 +362,7 @@ class BehaviorReview:
         ):
             reason = "The requested function body is unchanged."
         elif target.signature_changed(root):
-            reason = "Restore the public signature, including keyword names and defaults."
+            reason = "Honor the public signature required by the task, including keyword names and defaults."
         if self.cases:
             # Scope and signature advice cannot replace the executable check.
             failure, evidence = self._check(revision, digest)

@@ -32,7 +32,7 @@ _INTERFACE = re.compile(
 )
 # Parameters are names only. Arguments with values would be setup calls.
 _TARGET = re.compile(
-    rf"(?:fix|implement|repair) (`?)({_SYMBOL})(?:\(\s*(?:[^\W\d]\w*(?:\s*,\s*[^\W\d]\w*)*)?\s*\))?\1", re.I
+    rf"(?:fix|implement|repair) (`?)({_SYMBOL})(?:\(\s*((?:[^\W\d]\w*(?:\s*,\s*[^\W\d]\w*)*)?)\s*\))?\1", re.I
 )
 _MARKER = re.compile(r"^(?:(?:[-*+>]|\d+[.)]|#{1,6}|\[[ xX]\])\s+)*")
 
@@ -48,7 +48,9 @@ def _clauses(text):
     """Strip presentation only at statement boundaries, never inside Python."""
     text = _MARKER.sub("", text.strip())
     text = re.sub(r"(?i)^constraints?:\s*", "", text)
-    text = re.sub(r"(\*{1,2})([^*\n]+)\1", r"\2", text)
+    emphasis = re.fullmatch(r"(\*{1,2})([^*\n]+)\1(\.?)", text)
+    if emphasis:
+        text = emphasis[2] + emphasis[3]
     for clause in re.split(r"(?<=[.!?;])\s+|[。！？；]", text):
         clause = re.sub(r"(?i)^please\s+", "", clause.strip()).removesuffix(".")
         if clause:
@@ -67,6 +69,7 @@ class EditContract:
     ambiguous_scope: bool = False
     omissions: set[str] = field(default_factory=set)
     targets: set[str] = field(default_factory=set)
+    parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     statements: list[tuple[int, str]] = field(default_factory=list)
 
     def entries(self):
@@ -119,6 +122,10 @@ class EditContract:
         target = _TARGET.fullmatch(clause)
         if target:
             self.targets.add(target[2])
+            if target[3] is not None:
+                names = tuple(part.strip() for part in target[3].split(",")) if target[3] else ()
+                if len(set(names)) != len(names) or self.parameters.setdefault(target[2], names) != names:
+                    return False
             return True
         interface = _INTERFACE.fullmatch(clause)
         if interface or _PRESERVE.fullmatch(clause):

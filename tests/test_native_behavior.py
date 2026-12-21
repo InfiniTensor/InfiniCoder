@@ -110,7 +110,7 @@ class BehaviorReviewTests(unittest.TestCase):
         review = self.review(task.format("totals.py"))
         self.assertEqual(review.target.path, "totals.py")
         self.assertEqual(len(review.cases), 1)
-        for path in ("layout.py", "./layout.py", "`layout.py`"):
+        for path in ("layout.py", "./layout.py", "`layout.py`", "`./*/totals*.py`"):
             self.assertIsNone(self.review(task.format(path)))
         for restriction in (
             "- Only edit layout.py.", "- [ ] Only edit layout.py.", "*Only edit layout.py.*",
@@ -493,6 +493,8 @@ class BehaviorReviewTests(unittest.TestCase):
                 "env bash -c 'echo partial > totals.py; false; true'",
                 r"env -u PYTHONPATH timeout -k 1 5 find . -name totals.py -exec false {} \; > totals.py",
                 "env --unknown cp totals.py copy",
+                "builtin set +e; false; true",
+                "find . -name totals.py <<'END' > totals.py -exec false {} \\;\nEND",
                 "cat <(echo 'def size(values): return 1'; exit 7) > totals.py",
                 'out=totals.py; printf %s "$(false)" > "${out}"',
                 "cat > totals.py <<EOF\n$(false)\nEOF",
@@ -500,7 +502,11 @@ class BehaviorReviewTests(unittest.TestCase):
                 result = env.execute({"command": command})
                 self.assertNotEqual(result["returncode"], 0)
                 self.assertEqual((review.root / "totals.py").read_bytes(), self.source.read_bytes())
-            for command in ("echo text > source", "env -u X LC_ALL=C timeout --kill-after=1 5 cp source copy"):
+            for command in (
+                "echo text > source",
+                "env -u X LC_ALL=C timeout --kill-after=1 5 cp source copy",
+                "env -u X timeout 5 find . -name '*.py' -exec cat '{}' + > out",
+            ):
                 self.assertEqual(env.execute({"command": command})["returncode"], 0)
             result = env.execute({"command": (
                 "out=totals.py; cat > \"${out}\" <<'PY'\n"

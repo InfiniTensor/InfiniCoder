@@ -36,7 +36,7 @@ _SHELLS = frozenset(("sh", "bash", "dash", "zsh", "ksh", "fish"))
 _DATA_COMMANDS = frozenset("cat cp mv ls grep echo printf tee head tail wc diff cmp".split())
 _VALUE = re.compile(r"\$\{[A-Za-z_]\w*\}|\$\(\([0-9 \t+*/%<>&|^~!-]+\)\)")
 _HERE = re.compile(
-    r"""<<[ \t]*(['"]?)([A-Za-z_]\w*)\1[ \t]*([^\n]*)\n"""
+    r"""<<[ \t]*(['"]?)([A-Za-z_]\w*)\1(?=[ \t\n|<>])([^\n]*)\n"""
 )
 
 
@@ -57,13 +57,10 @@ def _invocation(argv):
     """Resolve a statically identified utility and its own operands."""
     while argv:
         name, args = argv[0].rsplit("/", 1)[-1], argv[1:]
-        if not name or _DYNAMIC.search(name):
+        if not name or _DYNAMIC.search(argv[0]):
             return None
         if name not in _WRAPPERS:
             return name, args
-        # Expansions can shift option, duration and command boundaries.
-        if any(_DYNAMIC.search(arg) for arg in args):
-            return None
         try:
             _, argv = getopt.getopt(args, *_WRAPPERS[name])
         except getopt.GetoptError:
@@ -75,6 +72,9 @@ def _invocation(argv):
             if not argv or not re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", argv[0]):
                 return None
             argv = argv[1:]
+        # Check only consumed wrapper fields. Operands belong to the child.
+        if any(_DYNAMIC.search(arg) for arg in args[:len(args) - len(argv)]):
+            return None
     return None
 
 
@@ -87,7 +87,7 @@ def _reports_failure(argv):
     if name in _DATA_COMMANDS:
         return True
     if name in _COMPOUND or name in _SHELLS or name in {
-        "!", ".", "eval", "exec", "set", "shopt", "source", "trap",
+        "!", ".", "builtin", "eval", "exec", "set", "shopt", "source", "trap",
     }:
         return False
     if name == "find":
@@ -110,18 +110,12 @@ def _reports_failure(argv):
                    or arg in ("eval", "source") for arg in args)
 
 
-def _literal_document_end(command, start):
+def _literal_document(command, start):
     """Skip only a complete, non-executable here-document, never later commands."""
     header = _HERE.match(command, start)
     if not header:
         return None
-    # Check the whole trailing pipeline/redirection as command syntax,
-    # never as part of the literal body.
-    tail = header[3]
-    if tail and (
-        not tail.startswith(("|", ">")) or "<<" in tail
-        or not checked_shell_command("cat " + tail)
-    ):
+    if "<<" in header[3] or header[3].endswith("\\"):
         return None
     end = re.compile(r"^" + re.escape(header[2]) + r"$", re.M).search(command, header.end())
     if not end:
@@ -129,7 +123,8 @@ def _literal_document_end(command, start):
     body = command[header.end():end.start()]
     if not header[1] and any(c in body for c in ("$", "`", "\\\n")):
         return None
-    return end.end()
+    # Resume lexing immediately after the delimiter. Only the body is data.
+    return header.start(3), header.end() - 1, end.end()
 
 
 def classify_shell_control(command):
@@ -166,6 +161,7 @@ def _classify(command, *, guarded):
     quote = None
     quote_start = None
     background = None
+    document = None
     i = 0
 
     def finish_word():
@@ -182,6 +178,14 @@ def _classify(command, *, guarded):
             word_start = None
 
     while i < len(command):
+        if document is not None and i >= document[0]:
+            finish_word()
+            if i != document[0] or quote is not None or redirect:
+                return result("unknown", "unsupported_heredoc", i)
+            command_start = True
+            i = document[1]
+            document = None
+            continue
         c = command[i]
         if quote == "'":
             if c == "'":
@@ -227,11 +231,12 @@ def _classify(command, *, guarded):
             end = command.find("\n", i)
             i = len(command) if end < 0 else end
             continue
-        if guarded and command.startswith("<<", i):
-            end = _literal_document_end(command, i)
-            if end is not None:
+        if guarded and document is None and command.startswith("<<", i):
+            block = _literal_document(command, i)
+            if block is not None:
                 finish_word()
-                i = end
+                i, newline, end = block
+                document = (newline, end)
                 continue
         if guarded and command.startswith("{}", i):
             if word_start is None:
@@ -275,6 +280,8 @@ def _classify(command, *, guarded):
             word_start = i
         word.append(c)
         i += 1
+    if document is not None:
+        return result("unknown", "unsupported_heredoc", i)
     if quote is not None:
         return result("unknown", "unclosed_quote", quote_start, quote)
     finish_word()
