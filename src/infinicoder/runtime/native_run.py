@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 
-from infinicoder.execution.workspace_tools import ProcessCancelled
+from infinicoder.execution.workspace_tools import ProcessCancelled, write_run_record
 from infinicoder.memory.native_memory import MemoryCapacityError
 from infinicoder.models.model_client import ProviderError
 from infinicoder.runtime.agent_execution import (
@@ -565,7 +565,5 @@ class NativeRunCore:
             error=error,
             acceptance_error=acceptance_error,
         )
-        marker.write_text(
-            json.dumps(asdict(outcome), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        write_run_record(marker, asdict(outcome))
         return outcome

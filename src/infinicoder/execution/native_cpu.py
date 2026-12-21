@@ -246,7 +246,7 @@ class ScriptAcceptance:
             raise ValueError("frozen caller check changed")
         folder = state / "independent-final"
         folder.mkdir(exist_ok=False)
-        snapshot = Snapshot(request.workspace, folder / "workspace")
+        snapshot = Snapshot(request.workspace, folder / "workspace", native=True)
         tree = Workspace(snapshot.dir)
         inputs = {} if pending_path is not None else None
         revision = tree.input_revision if pending_path is not None else tree.revision
@@ -258,6 +258,9 @@ class ScriptAcceptance:
             "import runpy,sys;sys.path.insert(0,'/workspace');runpy.run_path('/tmp/ic-final-check.py',run_name='__main__')",
         ]
         argv = self.execution.builder(snapshot.dir, command)
+        argv[-len(command) : -len(command)] = [
+            "--setenv", "PYTEST_ADDOPTS", "-o cache_dir=/tmp/pytest-cache",
+        ]
         if pending_path is not None:
             # This is the actual test tree, one copy beyond the staged overlay.
             # Bind the tested source read-only and audit the entire resulting tree.
@@ -268,6 +271,10 @@ class ScriptAcceptance:
                 "--ro-bind", str(target), "/workspace/" + pending_path
             ]
         argv[-len(command) : -len(command)] = ["--ro-bind", str(frozen), "/tmp/ic-final-check.py"]
+        if snapshot.absolute_links:
+            # Preserve the verified host view for revisions and artifacts.
+            # Inside the private namespace the same prefix names /workspace.
+            argv[-len(command) : -len(command)] = ["--symlink", "/workspace", str(snapshot.dir.resolve())]
         remaining = self.timeout - (time.monotonic() - started)
         if deadline is not None:
             remaining = min(remaining, deadline - time.monotonic())

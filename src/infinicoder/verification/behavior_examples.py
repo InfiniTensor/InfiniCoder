@@ -125,7 +125,7 @@ def behavior_checkout(root, destination, deadline):
             remaining -= path.stat().st_size
             if remaining < 0 or entries < 0 or time.monotonic() >= deadline:
                 raise ValueError("repair checkout exceeds budget")
-    return Snapshot(root, destination).dir
+    return Snapshot(root, destination, native=True).dir
 
 
 def check_endpoint(execution, root, endpoint, cases, deadline, *, replay=False):

@@ -9,7 +9,7 @@ import stat
 from tempfile import TemporaryDirectory
 import time
 
-from infinicoder.execution.workspace_tools import Workspace, sha256, tree_copier
+from infinicoder.execution.workspace_tools import Workspace, sha256, tree_copier, write_run_record
 from infinicoder.runtime.agent_execution import (
     CoreDeadline,
     FinalAcceptance,
@@ -17,7 +17,7 @@ from infinicoder.runtime.agent_execution import (
     validate_native_request,
     validate_observation_path,
 )
-from infinicoder.verification.verification import Snapshot, public_cases, public_report_status
+from infinicoder.verification.verification import Snapshot, link_store, public_cases, public_report_status
 
 
 def source_bytes(root, path):
@@ -90,7 +90,11 @@ class EditCheckpoint:
         copy = tree_copier(check_time)
         with ExitStack() as stack:
             backups = []
-            for root in (self.root, Path(scratch)):
+            roots = [self.root, Path(scratch)]
+            aliases = link_store(self.root)
+            if aliases.exists():
+                roots.append(aliases)
+            for root in roots:
                 temp = stack.enter_context(TemporaryDirectory(dir=root.parent, prefix=".action-"))
                 backup = Path(temp) / "before"
                 shutil.copytree(root, backup, symlinks=True, copy_function=copy, ignore=entries)
@@ -101,7 +105,7 @@ class EditCheckpoint:
                 yield result
                 if self._success(result):
                     try:
-                        _validate_draft((self.root, scratch), check_time)
+                        _validate_draft(roots, check_time)
                     except (OSError, ValueError) as exc:
                         result.update(returncode=1, exception_info=f"Unusable draft: {exc}")
                     else:
@@ -177,6 +181,15 @@ class PendingEdit:
         # successful replacement into a reported rejection.
         deadline = min(deadline, deadline_at())
         if final.passed and sha256(self.data) != self.before:
+            # A managed run has already claimed this marker. Persist the two
+            # possible states before the atomic source replacement, so a crash
+            # before the final receipt can be reconciled without replay.
+            marker = Path(request.state_dir) / "native-run.json"
+            if marker.is_file():
+                write_run_record(marker, dict(
+                    status="publishing", path=self.path, before=self.before,
+                    candidate=sha256(self.data), revision=self.revision,
+                ))
             origin.replace_source(
                 self.path, self.before, self.data, deadline=deadline, expected_revision=self.revision
             )
@@ -187,7 +200,7 @@ class PendingEdit:
     def _check_overlay(self, request, origin, directory, deadline):
         from infinicoder.execution.native_cpu import ScriptAcceptance
 
-        clean = Snapshot(request.workspace, directory)
+        clean = Snapshot(request.workspace, directory, native=True)
         target = Workspace(clean.dir, [self.path], preserve_mode=True)
         if target.input_revision(deadline=deadline) != origin.input_revision(deadline=deadline, snapshot=True):
             raise ValueError("workspace changed during checkout")
@@ -227,7 +240,9 @@ class FileDelivery:
         self.origin = Workspace(request.workspace, [self.path], preserve_mode=True)
         self.before = source_bytes(request.workspace, self.path)
         self.revision = self.origin.input_revision(deadline=deadline)
-        work = Snapshot(request.workspace, self.directory / "draft").dir
+        checkout = Snapshot(request.workspace, self.directory / "draft", native=True)
+        checkout.mount_at("/workspace")
+        work = checkout.dir
         if source_bytes(work, self.path) != self.before:
             raise ValueError("source changed during checkout")
         self.draft = replace(request, workspace=work, delivery_path=None, draft_factory=None)

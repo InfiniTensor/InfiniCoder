@@ -5,6 +5,7 @@ Shell execution is opt-in in the runtime; use a container/VM for untrusted code.
 
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,22 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def tree_copier(check_time=None):
+def write_run_record(path, value):
+    """Never truncate an existing receipt, even on encoding or storage failure."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="ascii", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(value, stream, ensure_ascii=True, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def tree_copier(check_time=None, *, link_counts=None):
     """Share file identities only among destinations of one logical checkout."""
     copies = {}
 
@@ -36,6 +52,8 @@ def tree_copier(check_time=None):
                 os.link(copies[key], destination)
                 return destination
             copies[key] = destination
+            if link_counts is not None:
+                link_counts[Path(destination)] = info.st_nlink
         if not check_time:
             return shutil.copy2(source, destination)
         with open(source, "rb") as src, open(destination, "xb") as dst:
@@ -437,7 +455,12 @@ class Workspace:
             from infinicoder.verification.verification import SNAPSHOT_IGNORE, snapshot_link
 
         def link_value(path):
-            return snapshot_link(self.root, path) if snapshot else os.readlink(path)
+            raw = snapshot_link(self.root, path) if snapshot else os.readlink(path)
+            # Absolute links are rebased between private host copies. Compare
+            # their logical mount targets without conflating relative spellings.
+            if modes and Path(raw).is_absolute() and Path(raw).is_relative_to(self.root):
+                return str(Path("/workspace") / Path(raw).relative_to(self.root))
+            return raw
 
         def check_time():
             if deadline is not None and time.monotonic() >= deadline:

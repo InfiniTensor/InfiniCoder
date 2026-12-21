@@ -192,18 +192,32 @@ def snapshot_link(root, path):
         current = (current / part).resolve()
         if not current.is_relative_to(root):
             raise ValueError("Workspace link traverses outside source scope: " + str(path.relative_to(root)))
-    if not os.path.isabs(raw):
-        return raw
-    # Keep any '..' following a link in the target. relpath on the whole
-    # target would incorrectly fold it before resolving the preceding link.
-    tail = Path(raw).relative_to(root)
-    return str(Path(os.path.relpath(root, path.parent)) / tail)
+    return raw
+
+
+def link_store(root):
+    """Private names for aliases outside the copied tree, never mounted as inputs."""
+    return root.with_name("." + root.name + "-links")
+
+
+def _restore_counts(root, counts):
+    store = link_store(root)
+    total = 0
+    for copy, count in counts.items():
+        missing = count - copy.stat().st_nlink
+        if missing < 0 or total + missing > 4096:
+            raise ValueError("unsupported or unstable snapshot hard link count")
+        for _ in range(missing):
+            if not total:
+                store.mkdir(mode=0o700)
+            os.link(copy, store / str(total))
+            total += 1
 
 
 class Snapshot:
     """Frozen file-set copy of a workspace for isolated verification."""
 
-    def __init__(self, workspace_root, snapshot_dir, excluded_paths=()):
+    def __init__(self, workspace_root, snapshot_dir, excluded_paths=(), *, native=False):
         from infinicoder.execution.workspace_tools import tree_copier
 
         self.source = Path(workspace_root).resolve()
@@ -228,6 +242,7 @@ class Snapshot:
             )
             return values
 
+        self.absolute_links = {}
         links = {}
         # Preserve contained repository links as links, never as host-file copies.
         # Absolute internal links are rebased into the isolated snapshot.
@@ -262,14 +277,24 @@ class Snapshot:
         if self.dir.exists():
             shutil.rmtree(self.dir, ignore_errors=True)
         self.dir.mkdir(parents=True)
+        counts = {} if native else None
         shutil.copytree(
             self.source, self.dir, ignore=ignored, dirs_exist_ok=True,
-            symlinks=True, copy_function=tree_copier(),
+            symlinks=True, copy_function=tree_copier(link_counts=counts),
         )
+        if counts:
+            _restore_counts(self.dir, counts)
         for relative, (raw, _, is_directory, _) in links.items():
             p = self.dir / relative
             if not p.is_symlink():
                 raise ValueError("Workspace link changed while snapshot was copied")
+            if Path(raw).is_absolute():
+                tail = Path(raw).relative_to(self.source)
+                if native:
+                    self.absolute_links[p] = tail
+                    raw = str(self.dir.resolve() / tail)
+                else:
+                    raw = str(Path(os.path.relpath(self.dir, p.parent)) / tail)
             if os.readlink(p) != raw:
                 p.unlink()
                 p.symlink_to(raw, target_is_directory=is_directory)
@@ -289,6 +314,12 @@ class Snapshot:
                         raise ValueError(f"Snapshot changed the link target: {relative}")
         if links:
             raise ValueError("Workspace link missing from snapshot")
+
+    def mount_at(self, root):
+        """Translate validated absolute targets to the isolated mount namespace."""
+        for path, tail in self.absolute_links.items():
+            path.unlink()
+            path.symlink_to(Path(root) / tail)
 
     def revision(self, excluded_paths=()):
         """Content hash over the snapshot (independent of live workspace)."""

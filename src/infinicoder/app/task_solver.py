@@ -289,9 +289,9 @@ def inspect_task(
 def _write_report(state_dir, report):
     path = Path(state_dir) / "capabilities.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".next")
-    temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    from infinicoder.execution.workspace_tools import write_run_record
+
+    write_run_record(path, report)
 
 
 def _finish_report(state_dir, report):

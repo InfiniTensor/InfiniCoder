@@ -409,6 +409,7 @@ class DeliveryTests(unittest.TestCase):
             (self.workspace / "config").symlink_to("current/../state.sqlite")
             (self.workspace / "primary").symlink_to("current/../../state.sqlite")
             (self.workspace / "latest").hardlink_to(business)
+            (self.workspace.parent / "cache").hardlink_to(business)
         delivery = FileDelivery(
             self.delivery.request, self.workspace.parent / "second", time.monotonic() + 30
         )
@@ -423,6 +424,8 @@ class DeliveryTests(unittest.TestCase):
                 latest = request.workspace / "latest"
                 self.assertTrue(latest.samefile(request.workspace / "config"))
                 self.assertFalse(latest.samefile(business))
+                self.assertEqual(latest.stat().st_nlink, business.stat().st_nlink)
+                self.assertTrue((request.workspace / "alias.py").readlink().is_absolute())
             self.assertEqual(
                 (request.workspace / "data/state.sqlite").read_bytes(), business.read_bytes()
             )
