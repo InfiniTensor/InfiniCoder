@@ -5,12 +5,17 @@ import json
 from pathlib import PurePosixPath
 import re
 
-from infinicoder.verification.input_semantics import describes_io
+from infinicoder.verification.input_semantics import InputContract
 from infinicoder.verification.public_examples import task_statements
 
 
 _SYMBOL = r"[^\W\d]\w*(?:\.[^\W\d]\w*)+"
 _FILE = r"[\w/-]+(?:\.[\w-]+)+"
+# Unquoted names can denote either a file to create or a Python symbol.
+_FILE_SUFFIXES = frozenset(
+    ".py .pyi .c .cc .cpp .cxx .h .hpp .cu .cuh .rs .js .ts .go .java .sh "
+    ".toml .cfg .ini .json .yaml .yml .md .txt".split()
+)
 _PATH = re.compile(rf"""([`'"]?)((?:\./|/workspace/)?{_FILE})\1""")
 _ONLY = re.compile(
     r"(?:only (?:edit|modify|change)|(?:edit|modify|change) only|allowed scope:\s*([\w.]+) in)\s+(.+)", re.I
@@ -44,13 +49,18 @@ def relative_path(name):
     return str(path)
 
 
+# Emphasis is presentation only when it encloses complete prose tokens.
+# Requiring both boundaries preserves path globs, including "*name*.py".
+_EMPHASIS = re.compile(
+    r"(?<![^\s:：。！？；])(\*{1,2})([^*\n]+)\1(?=$|\s|[:：。！？；]|[.!?;](?:$|\s))"
+)
+
+
 def _clauses(text):
-    """Strip presentation only at statement boundaries, never inside Python."""
+    """Normalize prose once before splitting, even if punctuation is emphasized."""
     text = _MARKER.sub("", text.strip())
-    text = re.sub(r"(?i)^constraints?:\s*", "", text)
-    emphasis = re.fullmatch(r"(\*{1,2})([^*\n]+)\1(\.?)", text)
-    if emphasis:
-        text = emphasis[2] + emphasis[3]
+    text = _EMPHASIS.sub(r"\2", text)
+    text = re.sub(r"(?i)^constraints?[:：]\s*", "", text)
     for clause in re.split(r"(?<=[.!?;])\s+|[。！？；]", text):
         clause = re.sub(r"(?i)^please\s+", "", clause.strip()).removesuffix(".")
         if clause:
@@ -70,6 +80,7 @@ class EditContract:
     omissions: set[str] = field(default_factory=set)
     targets: set[str] = field(default_factory=set)
     parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    inputs: InputContract = field(default_factory=InputContract)
     statements: list[tuple[int, str]] = field(default_factory=list)
 
     def entries(self):
@@ -144,7 +155,7 @@ class EditContract:
             return False
         allow, deny = _ONLY.fullmatch(clause), _DENY.fullmatch(clause)
         if not (allow or deny):
-            return describes_io(clause)
+            return self.inputs.declare(clause)
         literal = allow[2] if allow else deny[1]
         if deny and literal.lower() in ("tests", "the tests"):
             self.protect_tests = True
@@ -156,13 +167,17 @@ class EditContract:
                 self.protected.add(name)
                 return True
             if allow and name:
-                explicit = path[1] or "/" in literal or allow[1]
+                explicit = path[1] or "/" in literal or allow[1] or PurePosixPath(name).suffix in _FILE_SUFFIXES
                 try:
                     known_file = explicit or (workspace / name).is_file()
                 except OSError:
                     known_file = False
                 if known_file and self._allow([name], allow[1]):
                     return True
+                if not known_file and re.fullmatch(_SYMBOL, name):
+                    # A bare qualified function is not a filesystem permission.
+                    self.targets.add(name)
+                    return False
         if allow or "." in literal:
             self.ambiguous_scope = True
         return False

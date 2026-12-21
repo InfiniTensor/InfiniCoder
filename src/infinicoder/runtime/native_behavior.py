@@ -13,7 +13,6 @@ from infinicoder.execution.native_cpu import CpuExecution
 from infinicoder.execution.native_delivery import source_bytes
 from infinicoder.execution.workspace_tools import Workspace, sha256
 from infinicoder.verification.behavior_examples import check_endpoint
-from infinicoder.verification.input_semantics import add_invariants
 from infinicoder.verification.public_examples import public_examples
 
 
@@ -187,8 +186,8 @@ class BehaviorReview:
                     p.kind == Parameter.KEYWORD_ONLY and p.default is Parameter.empty
                     for p in target.signature.parameters.values()
                 )
-                add_invariants(
-                    request.spec.task, target.parameters, bound.cases, bound.origins,
+                contract.inputs.bind(
+                    target.parameters, bound.cases, bound.origins, bound.omissions,
                     allow_stream=target.preserve_signature and not required_keywords,
                 )
             except (OSError, ValueError, SyntaxError, RecursionError, OverflowError) as exc:

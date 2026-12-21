@@ -504,6 +504,8 @@ class BehaviorReviewTests(unittest.TestCase):
                 self.assertEqual((review.root / "totals.py").read_bytes(), self.source.read_bytes())
             for command in (
                 "echo text > source",
+                "[ -s source ]; command -v cp; env | grep PATH",
+                "find . -regex '.*/source$' -exec cat '{}' + > copy",
                 "env -u X LC_ALL=C timeout --kill-after=1 5 cp source copy",
                 "env -u X timeout 5 find . -name '*.py' -exec cat '{}' + > out",
             ):
@@ -805,6 +807,11 @@ class BehaviorReviewTests(unittest.TestCase):
         )
         review = self.review(task)
         self.assertEqual(len(review.cases), 3)
+        self.assertFalse(review.omissions)
+        combined = task.replace("and returns the first", "and returns a new list. Return the first")
+        declared = self.review(combined + "\nassert layout.size([1], 1) == [1]")
+        self.assertFalse(declared.omissions)
+        self.assertIs(declared.cases[0]["aliases_input"], False)
         self.assertIn("single-pass", review.observe(2, submitting=True))
         self.source.write_text("def size(items, limit): return list(items)[:limit]\n")
         self.assertIn("reads", review.observe(4, submitting=True))
@@ -820,7 +827,7 @@ class BehaviorReviewTests(unittest.TestCase):
 
         require_namespace()
         task = (
-            "Fix layout.size. Preserve interfaces. Returns a new list. No input mutation.\n"
+            "Fix layout.size. Preserve interfaces.\n- Please return a new list.\n- **No input mutation.**\n"
             "assert layout.size([2,1]) == [1,2]"
         )
         review = self.review(task)
@@ -828,6 +835,10 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIn("failed twice", review.observe(2, submitting=True))
         actual = next(e["actual"] for e in review.events if e["status"] == "mismatch")
         self.assertEqual(actual, dict(expect=[1, 2], mutated=True, aliases_input=True))
+        nested = self.review(task.replace("size([2,1])", "size({'x':[1,2]})"))
+        self.source.write_text("def size(values): values['x'] = list(values['x']); return values['x']\n")
+        nested.observe(2, submitting=True)
+        self.assertEqual(next(e["actual"] for e in nested.events if e["status"] == "mismatch"), actual)
         self.source.write_text("def size(values): return sorted(values)\n")
         self.assertIsNone(review.observe(4, submitting=True))
         self.assertEqual(review.events[-2]["status"], "matched")

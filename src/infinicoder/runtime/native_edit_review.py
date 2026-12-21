@@ -109,7 +109,8 @@ class NativeEditReview:
         )
 
     def review(self, action, call, *, can_retry):
-        if not (self.directories or self.sources or self.entries or self.protected or self.protect_tests):
+        if not (self.directories or self.sources or self.entries or self.protected
+                or self.protect_tests or self.ambiguous_scope):
             return None
         path = write_target(action.get("command", ""))
         if not path:
@@ -157,6 +158,11 @@ class NativeEditReview:
             return None
         if self._protected(path):
             return EditDecision("protected_file", path, f"The task requires {path} unchanged.")
+        if self.ambiguous_scope:
+            return EditDecision(
+                "ambiguous_scope", path,
+                "The file restrictions are ambiguous or unsupported. Clarify the scope before editing.",
+            )
         if self.sources:
             if path not in self.sources:
                 return self._scope(path, self.sources, "source_scope")

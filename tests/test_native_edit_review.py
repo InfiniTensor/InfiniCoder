@@ -69,6 +69,17 @@ class EditReviewTests(unittest.TestCase):
         self.assertFalse(rule.sources)
         self.assertIsNone(rule.review(overwrite("billing.py"), 1, can_retry=True))
         self.assertEqual(self.reviewer("Only edit client.py.").sources, ("client.py",))
+        for prefix in ("Fix client.total. ", "Fix client.total。", "Fix **client.total.** ", "Constraints:"):
+            rule = self.reviewer(f"{prefix}**Please only edit new.py.**")
+            self.assertEqual(rule.sources, ("new.py",))
+        for clause in (
+            "Only edit **service/impl.py**.", "**Only edit service/impl.py.**",
+            "**Only edit service/impl.py. Preserve interfaces**.", "**Only edit** service/impl.py.",
+            "Only edit new.py.", "Do not modify **client.py**.", "Only edit `src/*/client*.py`.",
+        ):
+            review = self.reviewer(f"Fix client.total. {clause}")
+            self.assertFalse(review.permits_repair("client.py"), clause)
+            self.assertIsNotNone(review.review(overwrite("client.py"), 1, can_retry=True), clause)
 
     def test_scope_distinguishes_project_edits_scratch_and_requested_artifacts(self):
         rule = self.reviewer("Only edit service/impl.py.", required_artifacts=["result.json"])

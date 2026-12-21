@@ -14,11 +14,13 @@ from infinicoder.verification.verification import SNAPSHOT_IGNORE, Snapshot
 _RUN = """
 import importlib, json, operator, sys
 
-def snapshot(value):
+def snapshot(value, references):
     if type(value) is dict:
-        return (dict, tuple((snapshot(k), snapshot(v)) for k, v in value.items()))
+        references.append(value)
+        return (dict, id(value), tuple((snapshot(k, references), snapshot(v, references)) for k, v in value.items()))
     if type(value) is list:
-        return (list, tuple(map(snapshot, value)))
+        references.append(value)
+        return (list, id(value), tuple(snapshot(item, references) for item in value))
     return (type(value), value)
 
 def input_lists(value):
@@ -39,13 +41,14 @@ for case in json.loads(sys.argv[3]):
     args = case['args']
     kwargs = case.get('kwargs', {})
     expected = case['metrics']
+    # Retain the original roots even if an argument becomes an iterator.
+    inputs = [*args, *kwargs.values()]
     if 'mutated' in expected:
-        # Retain the input objects independently of iterator consumption.
-        inputs = [*args, *kwargs.values()]
-        before = snapshot(inputs)
+        references = []
+        before = snapshot(inputs, references)
     if 'aliases_input' in expected:
         # Hold references even if the call removes a nested list from its parent.
-        originals = [item for arg in (*args, *kwargs.values()) for item in input_lists(arg)]
+        originals = [item for arg in inputs for item in input_lists(arg)]
     slots = case.get('iterator', [])
     for i in slots if isinstance(slots, list) else [slots]:
         container = kwargs if isinstance(i, str) else args
@@ -74,9 +77,11 @@ for case in json.loads(sys.argv[3]):
             elif metric == 'reads':
                 row[metric] = initial - operator.length_hint(stream)
             elif metric == 'mutated':
-                row[metric] = before != snapshot(inputs)
+                row[metric] = before != snapshot(inputs, [])
             elif metric == 'aliases_input':
-                row[metric] = any(value is a for a in originals)
+                row[metric] = any(value is a for a in originals) or any(
+                    value is a for arg in inputs for a in input_lists(arg)
+                )
         # Compare before JSON can coerce tuples to lists or change mapping keys.
         failures = [key for key, wanted in expected.items() if not bool(row[key] == wanted)]
         assertion_failed = 'expect' in failures
