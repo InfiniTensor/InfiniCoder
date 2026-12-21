@@ -21,17 +21,17 @@
 | --- | ---: | --- |
 | `app/` | 9 | CLI、Python任务入口、配置和任务装配。选择执行后端，不另造智能体循环。 |
 | `models/` | 7 | InfiniLM兼容HTTP、真实tokenizer与上下文预算、物理请求账本和交付策略。 |
-| `runtime/` | 31 | Runtime与Native主循环、动作协议、实现工作器、失败反馈与局部修复。 |
+| `runtime/` | 37 | Runtime与Native主循环、动作协议、实现工作器、失败反馈与局部修复。 |
 | `runtime/extensions/` | 3 | 条件能力管线与分阶段修复；需要配置或任务选择才能启用。 |
 | `routing/` | 8 | 领域分类、模块标签与合同、能力卡和开发流程模板。 |
-| `analysis/` | 17 | 代码索引、作用域与use-def、调用候选、符号限定及张量数据流。 |
+| `analysis/` | 18 | 代码索引、作用域与use-def、调用候选、符号限定及张量数据流。 |
 | `languages/` | 2 | Python外围解析与C/C++/CUDA编译数据库及Clang适配。 |
-| `memory/` | 38 | 分层仓库记忆、读取覆盖、任务历史、检查点、接口与状态证据。 |
+| `memory/` | 39 | 分层仓库记忆、读取覆盖、任务历史、检查点、接口与状态证据。 |
 | `memory/source/` | 34 | 源位置、源码范围、问题式读取、按预算交付与版本失效。 |
 | `planning/` | 28 | 任务合同、模块和依赖计划、阶段执行、问题分解、复查与重规划。 |
-| `execution/` | 10 | 文件范围、进程资源限制、CPU沙箱、任务私有文件和作用域核验。 |
-| `verification/` | 30 | 公开检查、故障复现、差分观察、训练状态检查及最终验收。 |
-| `search/` | 6 | 候选试验、完整检查点、分支恢复、公开反例筛选；适用于通用任务。 |
+| `execution/` | 11 | 文件范围、进程资源限制、CPU沙箱、任务私有文件和作用域核验。 |
+| `verification/` | 34 | 公开检查、故障复现、差分观察、训练状态检查及最终验收。 |
+| `search/` | 7 | 候选试验、完整检查点、分支恢复、公开反例筛选；适用于通用任务。 |
 | `optimization/` | 5 | 性能目标、外部测量、分析器和有条件的优化实现器。 |
 | `domains/operator/` | 25 | 逐元素、卷积、矩阵乘、归约和归一化的受限候选及调度策略。 |
 | `domains/sysdev/` | 1 | 生命周期的可观察检查，供系统设计诊断调用。 |
@@ -77,6 +77,14 @@ flowchart TD
 
 文本响应先通过格式和完成状态检查，再将动作交给 `NativeSandboxExecution`。后者使用调用方授权的命名空间argv和有界进程执行器；任务私有临时目录、写入范围及子进程超时仍由控制器管理。候选自报“通过”不能结束独立验收。Native当前是单次任务执行，不继承Runtime的完整恢复协议。
 
+#### Native 如何决定能否交付
+
+1. 普通编码由 `runtime/native_run.py` 组织。`runtime/edit_contract.py` 把任务拆成文件范围、接口要求和行为约束。`runtime/native_edit_review.py` 在执行前检查能识别的写入。实际授权仍由调用方与沙箱控制。
+2. 对支持的公开样例，`runtime/native_behavior.py` 复核当前失败。缺少初始化步骤或约束含义未确认时，样例只用于诊断。符合修复条件时，`runtime/behavior_repair.py` 在私有副本试改，复验失败就丢弃候选。
+3. 指定 `delivery_path` 时，`execution/native_delivery.py` 跟踪已完成动作对应的文件。单文件交付与隔离修复复用修改检查点，独立验收通过且待写回内容仍匹配时才能发布。普通工作区命令没有逐条回滚保证。
+
+详见 [Native 的编辑、验收与交付约定](api.md)。
+
 ### 模型层与InfiniLM的关系
 
 InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `CompatibleClient` 和Native的 `InfiniLMTextModel` 直接访问兼容聊天HTTP接口，不需要LiteLLM或外部mini-SWE安装包。服务URL、实际模型ID、密钥和tokenizer由调用方提供。Native使用文本动作协议，不要求开启服务端工具解析器。
@@ -107,6 +115,8 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | 受限算子候选 | `domain_compiler=True`且模式与合同匹配 | 不是任意算子编译器；不匹配时走模型流程 |
 | 基础计划与阶段检查 | 由任务范围、已有里程碑和工作器决定 | 不能据此宣称所有复杂任务均自主架构规划 |
 | Native源码记忆 | cpu-auto按可读源码和输入规模选择 | 严格检查上下文所有者，某些投影机制互斥 |
+| Native编辑审查 | 普通编码中识别到具体的写入目标 | 不能代替工作区权限限制 |
+| Native隔离修复 | 公开样例可重放、失败可复核且满足范围和预算条件 | 未核实的指令会阻止自动接管，样例通过后仍需独立验收 |
 | Native产物计划 | cpu-auto的多文件复杂任务且有写入权限、预算 | 当前还要求至少15次调用、300秒；其他路径可显式配置 |
 | Native任务历史 | `SolvePolicy(context="task")`等显式入口 | 与部分源码规划模式互斥，不自动叠加 |
 | 性能搜索/融合/候选分支 | 标准solve不自动全部启用 | 需外部测量、公开选择器、候选合同与共享预算 |
@@ -193,9 +203,11 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | 文件 | 用途 | 主要符号 |
 | --- | --- | --- |
 | [agent_execution.py](../../src/infinicoder/runtime/agent_execution.py) | CoreRequest/CoreBudget/CoreOutcome合同与Runtime/Native后端分派。 | `UnsupportedCore`、`CoreBudget`、`AuxiliaryCallBudget`、`FinalAcceptance`、`ModelBinding`、`NativeTaskBinding` 等 |
+| [behavior_repair.py](../../src/infinicoder/runtime/behavior_repair.py) | 管理隔离修复副本、复验和候选发布。 | `RepairTrial` |
 | [command_evidence.py](../../src/infinicoder/runtime/command_evidence.py) | Optional session-local public command observations;never acceptance proofs. | `identity`、`aliases`、`locations`、`observe`、`view`、`pack` |
 | [command_worker.py](../../src/infinicoder/runtime/command_worker.py) | 用受限命令实现代码变更的工作器。 | `shell`、`system_prompt`、`history_pairs`、`action`、`json_system_prompt`、`json_schema` 等 |
 | [compatible_tools.py](../../src/infinicoder/runtime/compatible_tools.py) | Opt-in complete XML compatibility without changing the shell workflow prompt. | `identity`、`decode` |
+| [edit_contract.py](../../src/infinicoder/runtime/edit_contract.py) | 统一解析任务中的编辑范围、接口与行为约束。 | `EditContract` |
 | [engine.py](../../src/infinicoder/runtime/engine.py) | Runtime核心调度：装配任务、上下文、权限、工作器、修复、会话和最终验收。 | `CommandArgvFormatError`、`command_argv`、`Runtime`、`run`、`main` |
 | [feedback.py](../../src/infinicoder/runtime/feedback.py) | 把公开观察转成修复上下文，绑定原动作和运行结果。 | `acceptance_packet`、`failed_observation`、`failure_packet`、`observation_packet`、`command_runtime_observation`、`command_runtime_text` 等 |
 | [format_repair.py](../../src/infinicoder/runtime/format_repair.py) | Optional model view of runtime-proven pre-dispatch format rejections. | `identity`、`project`、`recent_view` |
@@ -203,10 +215,14 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | [implementation_window.py](../../src/infinicoder/runtime/implementation_window.py) | One bounded implementation protocol after repeated current source coverage. | `digest`、`identity`、`requirement`、`eligible`、`close`、`observe` 等 |
 | [json_proposals.py](../../src/infinicoder/runtime/json_proposals.py) | One audited JSON delimiter repair;never rewrites model strings or source. | `load` |
 | [native_agent.py](../../src/infinicoder/runtime/native_agent.py) | 文本动作循环：查询、格式错误反馈、执行、退出与轨迹保存。 | `AgentConfig`、`NativeAgent` |
+| [native_behavior.py](../../src/infinicoder/runtime/native_behavior.py) | 在提交前复核公开样例，决定是否进入隔离修复。 | `BehaviorReview`、`RepairEvidence` |
+| [native_edit_review.py](../../src/infinicoder/runtime/native_edit_review.py) | 识别命令写入位置，检查文件范围和转发入口。 | `NativeEditReview`、`write_target` |
 | [native_environment.py](../../src/infinicoder/runtime/native_environment.py) | 沙箱环境的配置和完成检测基类，不提供宿主命令执行器。 | `NativeEnvironmentConfig`、`NativeEnvironment` |
 | [native_implementation_proposal.py](../../src/infinicoder/runtime/native_implementation_proposal.py) | One proposal then one original Native core run, on the original shared budget relay. | `run_implementation_proposal` |
 | [native_plain.py](../../src/infinicoder/runtime/native_plain.py) | 最小Native上下文观察器，记录实际输入而不补充代码知识。 | `NativePlainObserver` |
+| [native_progress.py](../../src/infinicoder/runtime/native_progress.py) | 跟踪动作是否产生新进展，识别重复探索。 | `NativeProgress` |
 | [native_protocol.py](../../src/infinicoder/runtime/native_protocol.py) | 动作解析、观察格式、提交与预算退出消息、递归状态合并。 | `InterruptAgentFlow`、`Submitted`、`LimitsExceeded`、`TimeExceeded`、`UserInterruption`、`FormatError` 等 |
+| [native_recovery.py](../../src/infinicoder/runtime/native_recovery.py) | 区分上下文容量不足和其他请求失败，控制恢复。 | `NativeRecovery`、`CapacityFailure` |
 | [native_run.py](../../src/infinicoder/runtime/native_run.py) | Native普通任务的预算边界、上下文接点、循环启动及最终验收。 | `CoreDeadline`、`NativeRunCore` |
 | [problem_decision.py](../../src/infinicoder/runtime/problem_decision.py) | Bounded source-supported next-action decisions,inside the original budget. | `schema`、`control`、`available`、`offer`、`context`、`check_lease` 等 |
 | [problem_worker.py](../../src/infinicoder/runtime/problem_worker.py) | 复杂问题实现模式，结合诊断与当前工作流。 | `finish`、`lease`、`select`、`decline`、`dispatch`、`applied` 等 |
@@ -216,7 +232,7 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | [protocol.py](../../src/infinicoder/runtime/protocol.py) | 模型动作与Runtime工具的结构化协议和校验。 | `final_payload`、`ActionProtocolError`、`validate_dispatch`、`action_schema` |
 | [qualified_worker.py](../../src/infinicoder/runtime/qualified_worker.py) | 以限定符号为目标的实现模式。 | `select` |
 | [recovery.py](../../src/infinicoder/runtime/recovery.py) | Evidence-based recovery across changing proposals, without task dispatch. | `RecoveryPolicy` |
-| [shell_control.py](../../src/infinicoder/runtime/shell_control.py) | Conservative shell *syntax* classification for read-only diagnostics. | `classify_shell_control` |
+| [shell_control.py](../../src/infinicoder/runtime/shell_control.py) | 区分只读诊断与受保护的编辑命令，校验支持的 Shell 语法。 | `classify_shell_control`、`checked_shell_command` |
 | [shell_loop.py](../../src/infinicoder/runtime/shell_loop.py) | Runtime文本动作链、当前工具、观察、编辑和验证衔接。 | `identity`、`all_tools`、`tools`、`system_prompt`、`decode`、`append` 等 |
 | [stalled_feedback.py](../../src/infinicoder/runtime/stalled_feedback.py) | 在重复失败或无进展时提供有证据的下一步反馈。 | `identity`、`lease`、`note_check`、`schedule`、`dispatch`、`context` |
 | [task_packet.py](../../src/infinicoder/runtime/task_packet.py) | 保留完整任务合同的task-first上下文格式。 | `identity`、`digest`、`render` |
@@ -260,6 +276,7 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | [native_effects.py](../../src/infinicoder/analysis/native_effects.py) | 从原生语法提取可观察的读写与生命周期候选。 | `identity`、`function_facts`、`current_native_inputs`、`current_native_facts`、`links` |
 | [native_macros.py](../../src/infinicoder/analysis/native_macros.py) | 宏定义与字面依赖视图，不模拟完整预处理器。 | `definitions`、`collect` |
 | [qualified_symbols.py](../../src/infinicoder/analysis/qualified_symbols.py) | 限定符号、作用域和静态所有者候选；不把动态分派当确定关系。 | `module_names`、`resolve`、`anchors` |
+| [source_analogies.py](../../src/infinicoder/analysis/source_analogies.py) | 从项目源码提取可供比较的相似实现。 | `Alternative`、`alternatives` |
 | [source_question_syntax.py](../../src/infinicoder/analysis/source_question_syntax.py) | 问题式读取返回的静态语法事实。 | 模块常量 / 内部辅助 |
 | [symbol_tools.py](../../src/infinicoder/analysis/symbol_tools.py) | 按符号读取和修改的受限操作，校验源码版本。 | `identity`、`split_symbol`、`callable_ranges`、`read_symbol`、`edit_symbol`、`read_function_body` 等 |
 | [syntax_edits.py](../../src/infinicoder/analysis/syntax_edits.py) | 语法编辑实现身份及与调用方权限的接口。 | `identity`、`preflight` |
@@ -301,6 +318,7 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | [native_single_history.py](../../src/infinicoder/memory/native_single_history.py) | 普通Native单次执行的历史适配，避免多个上下文所有者。 | `NativeSinglePhaseHistory` |
 | [native_task_evidence_context.py](../../src/infinicoder/memory/native_task_evidence_context.py) | One source plan plus a versioned working set under actual capacity pressure. | `NativeTaskEvidenceContext` |
 | [native_task_state_consolidation.py](../../src/infinicoder/memory/native_task_state_consolidation.py) | 以明确状态检查点保留任务约束和证据。 | `NativeTaskStateConsolidation` |
+| [native_window.py](../../src/infinicoder/memory/native_window.py) | 在上下文预算内保留后续动作需要的消息。 | `NativeWindow` |
 | [observed_interface_map.py](../../src/infinicoder/memory/observed_interface_map.py) | 从实际读取过的源码构造接口关系视图。 | `dump`、`digest`、`ObservedSource`、`InterfaceMap`、`definitions`、`blocks` 等 |
 | [pressure_context.py](../../src/infinicoder/memory/pressure_context.py) | Whole observed source regions compete with old history only under pressure. | `identity`、`configure_pressure_evidence`、`JointSnapshot`、`snapshot`、`assemble` |
 | [question_memory.py](../../src/infinicoder/memory/question_memory.py) | 按当前问题选择值、状态、资源或接口视图。 | `identity`、`select`、`pack` |
@@ -398,6 +416,7 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | [docker_task_history.py](../../src/infinicoder/execution/docker_task_history.py) | Caller-predeclared read-only task history for an owned Docker environment. | `DockerTaskHistoryMount` |
 | [execution.py](../../src/infinicoder/execution/execution.py) | ExecutionProfile、输出预算和执行限额。 | `ExecutionProfile`、`OutputBudget` |
 | [native_cpu.py](../../src/infinicoder/execution/native_cpu.py) | CPU沙箱与项目Python环境的装配。 | `CpuExecution`、`ScriptAcceptance` |
+| [native_delivery.py](../../src/infinicoder/execution/native_delivery.py) | 管理动作检查点、待发布修改和单文件交付。 | `FileDelivery`、`EditCheckpoint`、`PendingEdit` |
 | [native_sandbox.py](../../src/infinicoder/execution/native_sandbox.py) | 通过调用方命名空间构造器执行命令，记录执行并管理任务私有临时目录。 | `NativeSandboxExecution` |
 | [native_scope.py](../../src/infinicoder/execution/native_scope.py) | Optional Clang-backed native function packets, with exact body-only merges. | `restore`、`packet`、`configuration` |
 | [native_scoped_execution.py](../../src/infinicoder/execution/native_scoped_execution.py) | 检查Native允许修改的目录及执行前后源码身份。 | `ScopedNativeExecution`、`with_scoped_native_execution` |
@@ -409,16 +428,20 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 | 文件 | 用途 | 主要符号 |
 | --- | --- | --- |
 | [acceptance.py](../../src/infinicoder/verification/acceptance.py) | 在独立环境中执行任务绑定的验收。 | `VerificationExecutionError`、`VerificationBudgetError`、`VerificationControlStop`、`AcceptanceRunner` |
+| [acceptance_inputs.py](../../src/infinicoder/verification/acceptance_inputs.py) | 比较验收前后的输入快照。 | `unchanged_inputs` |
+| [behavior_examples.py](../../src/infinicoder/verification/behavior_examples.py) | 在独立进程中按顺序检查入口行为。 | `check_endpoint`、`behavior_checkout` |
 | [candidate_public_check.py](../../src/infinicoder/verification/candidate_public_check.py) | Caller-issued public correctness decoding, never inferred from model text. | `contract_hash`、`PublicCandidateVerdict`、`CandidatePublicCheck` |
 | [candidate_public_cpu.py](../../src/infinicoder/verification/candidate_public_cpu.py) | Explicit public CPU checker, separate from the private final-check script. | `CandidateCpuExecution`、`decode_public_cpu_result`、`CandidateScriptAcceptance` |
 | [check_identity.py](../../src/infinicoder/verification/check_identity.py) | Caller-declared checker identities, captured before candidate editing. | `checker_files` |
 | [checkpoint_procedure.py](../../src/infinicoder/verification/checkpoint_procedure.py) | 检查训练/恢复过程、状态与步骤的等价性。 | `CheckpointProcedureContract`、`CheckpointEndpoint`、`checkpoint_equivalence`、`checkpoint_check_report`、`CheckpointRunEndpoint`、`checkpoint_run_equivalence` 等 |
+| [input_semantics.py](../../src/infinicoder/verification/input_semantics.py) | 解析输入可变性、返回对象和迭代器要求。 | `InputContract` |
 | [native_public_failure_slice.py](../../src/infinicoder/verification/native_public_failure_slice.py) | 把公开执行故障的相关片段接到Native查询边界。 | `NativePublicFailureSlice`、`validate_public_sources` |
 | [native_public_reproduction.py](../../src/infinicoder/verification/native_public_reproduction.py) | The same initial public observation in both arms;optional trace in one arm. | `NativePublicReproductionBootstrap` |
 | [native_transition_probe.py](../../src/infinicoder/verification/native_transition_probe.py) | At most two actual candidate-bound public probes in the original Native core run. | `NativeTransitionProbe` |
 | [observations.py](../../src/infinicoder/verification/observations.py) | Opt-in, bounded Python call observations for independent checkers. | `describe`、`PythonObservationRecorder`、`render_observation`、`compact_observation` |
 | [public_check_client.py](../../src/infinicoder/verification/public_check_client.py) | 复制进沙箱的公开检查客户端；没有常规Python调用边。 | `main` |
 | [public_check_reports.py](../../src/infinicoder/verification/public_check_reports.py) | 将公开检查输出校验为有身份的结构化报告。 | `observed_versions`、`PublicCheckReports` |
+| [public_examples.py](../../src/infinicoder/verification/public_examples.py) | 识别任务中的公开断言并保留调用顺序。 | `task_statements`、`public_examples` |
 | [public_execution_facet.py](../../src/infinicoder/verification/public_execution_facet.py) | Reuse the tested execution strategy without another Native core/journal owner. | `PublicExecutionFacet` |
 | [public_performance_report.py](../../src/infinicoder/verification/public_performance_report.py) | 外部性能报告的来源与字段校验。 | `PublicPerformanceReport` |
 | [public_replay.py](../../src/infinicoder/verification/public_replay.py) | 公开复现的输入与执行记录合同，不是私有最终裁判。 | `digest`、`PublicReplaySpec`、`python_entry`、`describe_public_value`、`PublicTraceRecorder`、`PublicReplayCapability` |
@@ -443,6 +466,7 @@ InfiniCoder是智能体，InfiniLM提供独立的模型服务。Runtime的 `Comp
 
 | 文件 | 用途 | 主要符号 |
 | --- | --- | --- |
+| [analogy_repair.py](../../src/infinicoder/search/analogy_repair.py) | 基于相似实现组织候选修复。 | `AnalogyRepair` |
 | [binding_candidates.py](../../src/infinicoder/search/binding_candidates.py) | 从源码绑定假设提出候选，由原Runtime修改和验证。 | `identity`、`Proposal`、`propose`、`verify` |
 | [branch_hypothesis.py](../../src/infinicoder/search/branch_hypothesis.py) | 从失败提出受合同限制的备选实现假设。 | `HypothesisNotEstablished`、`instructions`、`parse`、`evidence_binding`、`bind_first_response` |
 | [candidate_checkpoint.py](../../src/infinicoder/search/candidate_checkpoint.py) | 完整候选工作区检查点，保留创建/删除文件并拒绝外链恢复。 | `CheckpointConflict`、`revision`、`CandidateCheckpoint`、`CandidateCheckpointStore` |

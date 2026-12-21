@@ -95,6 +95,9 @@ Runtime 新增显式的隔离检查配方：同时传入 `public_check_script` �
 可用 `./` 前缀区分文件路径与同名 Python 符号。禁止修改 `pricing/**` 或 `pricing/*` 时，按整棵子树保护。禁止修改 `pricing.total` 时，文件级审查会保守地保护 `pricing.py`。非文件类的业务描述不会单独拦截普通编辑。
 例如 `Do not modify inputs.` 保护调用方传入的对象，`Do not modify ./inputs.` 保护文件。
 若项目里已有同名文件且措辞有歧义，保留文件保护并暂停自动接管。单独的格式要求不会限制可编辑文件。
+用逗号或 `and` 并列的保护对象会分别处理。例如 `Keep api.py and the gateway/stage adapter interfaces unchanged.`
+会保护 `api.py`，同时允许在授权范围内修改实现文件。未核实的接口描述会阻止自动修复接管。
+该规则只拆分保护要求。如需指定多个允许写入的位置，请使用 `TaskSpec.allowed_paths`。
 文件范围冲突或使用不支持的路径模式时，编辑审查会退回可识别的写入。
 当任务点名 Python
 公开符号并要求保持接口时，运行时从当前源码跟踪简单的导入别名和原样参数转发。
