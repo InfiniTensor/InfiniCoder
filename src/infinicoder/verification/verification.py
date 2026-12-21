@@ -6,6 +6,7 @@ are parsed structurally; zero-test, all-skipped and collection-error
 outcomes are rejected explicitly instead of counting as success.
 """
 
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -320,6 +321,23 @@ class Snapshot:
         for path, tail in self.absolute_links.items():
             path.unlink()
             path.symlink_to(Path(root) / tail)
+
+    @contextmanager
+    def mounted_at(self, root):
+        """Expose the sandbox view only during execution, never during host checks."""
+        host = self.dir.resolve()
+        self.mount_at(root)
+        try:
+            yield
+        finally:
+            # Never follow a replaced parent or conceal edits by overwriting
+            # a changed link. Both revisions must see the same host spelling.
+            for path, tail in self.absolute_links.items():
+                parent = host / path.parent.relative_to(self.dir)
+                if (path.parent.resolve(strict=True) != parent or not path.is_symlink()
+                        or os.readlink(path) != str(Path(root) / tail)):
+                    raise ValueError("absolute snapshot link changed during verification")
+            self.mount_at(host)
 
     def revision(self, excluded_paths=()):
         """Content hash over the snapshot (independent of live workspace)."""

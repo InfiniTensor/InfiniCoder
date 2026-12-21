@@ -397,6 +397,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((self.workspace / "test_user.py").read_bytes(), b"edit")
 
     def test_checkout_comparison_respects_worktree_metadata_and_internal_links(self):
+        from infinicoder.verification.verification import Snapshot
+
         (self.workspace / ".git").write_text("gitdir: ../repo/.git/worktrees/project\n")
         (self.workspace / "data").mkdir()
         business = self.workspace / "data/state.sqlite"
@@ -410,6 +412,13 @@ class DeliveryTests(unittest.TestCase):
             (self.workspace / "primary").symlink_to("current/../../state.sqlite")
             (self.workspace / "latest").hardlink_to(business)
             (self.workspace.parent / "cache").hardlink_to(business)
+            snapshot = Snapshot(self.workspace, self.workspace.parent / "view", native=True)
+            alias = snapshot.dir / "alias.py"
+            before = snapshot.revision()
+            with snapshot.mounted_at("/workspace"):
+                self.assertEqual(alias.readlink(), Path("/workspace/api.py"))
+            self.assertTrue(alias.samefile(snapshot.dir / "api.py"))
+            self.assertEqual(snapshot.revision(), before)
         delivery = FileDelivery(
             self.delivery.request, self.workspace.parent / "second", time.monotonic() + 30
         )

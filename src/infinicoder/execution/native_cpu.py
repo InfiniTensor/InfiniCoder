@@ -271,16 +271,13 @@ class ScriptAcceptance:
                 "--ro-bind", str(target), "/workspace/" + pending_path
             ]
         argv[-len(command) : -len(command)] = ["--ro-bind", str(frozen), "/tmp/ic-final-check.py"]
-        if snapshot.absolute_links:
-            # Preserve the verified host view for revisions and artifacts.
-            # Inside the private namespace the same prefix names /workspace.
-            argv[-len(command) : -len(command)] = ["--symlink", "/workspace", str(snapshot.dir.resolve())]
-        remaining = self.timeout - (time.monotonic() - started)
-        if deadline is not None:
-            remaining = min(remaining, deadline - time.monotonic())
-        result = run_process(
-            argv, snapshot.dir, timeout=max(0, remaining), max_output=16000, spool_cap=4 * 1024**2
-        )
+        with snapshot.mounted_at("/workspace"):
+            remaining = self.timeout - (time.monotonic() - started)
+            if deadline is not None:
+                remaining = min(remaining, deadline - time.monotonic())
+            result = run_process(
+                argv, snapshot.dir, timeout=max(0, remaining), max_output=16000, spool_cap=4 * 1024**2
+            )
         summary = parse_test_summary(result.output)
         acceptable, reason = outcome_acceptable(summary)
         if summary.get("format") == "exit-code-only":
