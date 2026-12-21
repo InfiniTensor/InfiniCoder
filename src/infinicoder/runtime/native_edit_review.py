@@ -25,6 +25,8 @@ _SED = re.compile(rf"sed[ \t]+-i[ \t]+'[^'\n]+'[ \t]+{_DEST}")
 _INSTALL = re.compile(
     rf"""(?:cp|mv)[ \t]+(?:--[ \t]+)?(?P<q>['"]?)(?P<tmp>/tmp/{_PATH})(?P=q)[ \t]+{_DEST}"""
 )
+
+
 def _staged_target(command, expected=None):
     """Recognize a single literal copy or move out of scratch space."""
     match = _INSTALL.fullmatch(command)
@@ -89,28 +91,13 @@ class NativeEditReview:
         self.events = []
         self.advised = set()
 
-    def _protected(self, path):
-        if path in self.protected:
-            return True
-        file = PurePosixPath(path)
-        return self.protect_tests and (
-            any(part in ("test", "tests") for part in file.parts)
-            or file.stem.startswith("test_") or file.stem.endswith("_test")
-            or file.name in ("test.py", "tests.py", "conftest.py")
-        )
-
     def permits_repair(self, path):
-        """Narrow automatic edits within the caller's existing permissions."""
-        return (
-            not self.ambiguous_scope
-            and (not self.directories or path.startswith(self.directories))
-            and (not self.sources or path in self.sources)
-            and not self._protected(path)
-        )
+        """Use the same restrictions as dispatch, without the artifact exception."""
+        return self._restriction(path, artifact=False) is None
 
     def review(self, action, call, *, can_retry):
         if not (self.directories or self.sources or self.entries or self.protected
-                or self.protect_tests or self.ambiguous_scope):
+                or self.contract.protected_dirs or self.protect_tests or self.ambiguous_scope):
             return None
         path = write_target(action.get("command", ""))
         if not path:
@@ -151,22 +138,26 @@ class NativeEditReview:
             )
         return decision
 
-    def _decide(self, path, can_retry):
+    def _restriction(self, path, *, artifact):
         if self.directories and not path.startswith(self.directories):
             return self._scope(path, self.directories, "directory_scope")
-        if path in self.artifacts:
-            return None
-        if self._protected(path):
+        if self.contract.protects(path):
             return EditDecision("protected_file", path, f"The task requires {path} unchanged.")
+        if artifact:
+            return None
         if self.ambiguous_scope:
             return EditDecision(
                 "ambiguous_scope", path,
                 "The file restrictions are ambiguous or unsupported. Clarify the scope before editing.",
             )
-        if self.sources:
-            if path not in self.sources:
-                return self._scope(path, self.sources, "source_scope")
-            return None
+        if self.sources and path not in self.sources:
+            return self._scope(path, self.sources, "source_scope")
+        return None
+
+    def _decide(self, path, can_retry):
+        restriction = self._restriction(path, artifact=path in self.artifacts)
+        if restriction or self.sources or path in self.artifacts:
+            return restriction
         if not can_retry or not self.entries or not path.endswith(".py") or path in self.advised:
             return None
         if self.directories:

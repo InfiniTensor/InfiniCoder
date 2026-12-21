@@ -170,6 +170,11 @@ def _classify(command, *, guarded):
     document = None
     i = 0
 
+    def literal(c):
+        # Keep quoted dollars distinct from expansion syntax in the status
+        # analysis only. NUL cannot occur in a real command argument.
+        word.append("\0" if guarded and c == "$" else c)
+
     def finish_word():
         nonlocal word_start, command_start, redirect
         if word_start is not None:
@@ -197,7 +202,7 @@ def _classify(command, *, guarded):
             if c == "'":
                 quote = None
             else:
-                word.append(c)
+                literal(c)
             i += 1
             continue
         if c == "\\":
@@ -206,7 +211,7 @@ def _classify(command, *, guarded):
             if word_start is None:
                 word_start = i
             if command[i + 1] != "\n":
-                word.append(command[i + 1])
+                literal(command[i + 1])
             i += 2
             continue
         if guarded and c == "$":

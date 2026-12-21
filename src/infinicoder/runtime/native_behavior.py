@@ -325,7 +325,7 @@ class BehaviorReview:
         digest = sha256(raw)
         changed = digest != target.chain[-1][2]
         wrappers = target.changed_forwarders(root)
-        protected_changes = self.edit_review.protected.intersection(wrappers)
+        protected_changes = set(filter(self.edit_review.contract.protects, wrappers))
         if target.scope and not self.cases:
             revision = digest
         else:

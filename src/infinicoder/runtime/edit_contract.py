@@ -10,7 +10,7 @@ from infinicoder.verification.public_examples import task_statements
 
 
 _SYMBOL = r"[^\W\d]\w*(?:\.[^\W\d]\w*)+"
-_FILE = r"[\w/-]+(?:\.[\w-]+)+"
+_FILE = r"(?:[\w.-]+/)*[\w.-]+"
 # Unquoted names can denote either a file to create or a Python symbol.
 _FILE_SUFFIXES = frozenset(
     ".py .pyi .c .cc .cpp .cxx .h .hpp .cu .cuh .rs .js .ts .go .java .sh "
@@ -60,9 +60,10 @@ def _clauses(text):
     """Normalize prose once before splitting, even if punctuation is emphasized."""
     text = _MARKER.sub("", text.strip())
     text = _EMPHASIS.sub(r"\2", text)
-    text = re.sub(r"(?i)^constraints?[:：]\s*", "", text)
     for clause in re.split(r"(?<=[.!?;])\s+|[。！？；]", text):
-        clause = re.sub(r"(?i)^please\s+", "", clause.strip()).removesuffix(".")
+        clause = re.sub(r"(?i)^(?:constraints?[:：]\s*)?(?:please\s+)?", "", clause.strip())
+        if clause.endswith((".", "!", ";")):
+            clause = clause[:-1]
         if clause:
             yield clause
 
@@ -74,6 +75,7 @@ class EditContract:
     sources: tuple[str, ...] = ()
     function: str | None = None
     protected: set[str] = field(default_factory=set)
+    protected_dirs: set[str] = field(default_factory=set)
     protect_tests: bool = False
     preserve_interfaces: bool = False
     ambiguous_scope: bool = False
@@ -82,6 +84,16 @@ class EditContract:
     parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     inputs: InputContract = field(default_factory=InputContract)
     statements: list[tuple[int, str]] = field(default_factory=list)
+
+    def protects(self, path):
+        file = PurePosixPath(path)
+        if path in self.protected or any(str(p) in self.protected_dirs for p in file.parents):
+            return True
+        return self.protect_tests and (
+            any(part in ("test", "tests") for part in file.parts)
+            or file.stem.startswith("test_") or file.stem.endswith("_test")
+            or file.name in ("test.py", "tests.py", "conftest.py")
+        )
 
     def entries(self):
         """Derive lookup hints from declarations and actual assertion heads."""
@@ -160,24 +172,52 @@ class EditContract:
         if deny and literal.lower() in ("tests", "the tests"):
             self.protect_tests = True
             return True
-        path = _PATH.fullmatch(literal)
-        if path:
-            name = relative_path(path[2])
-            if deny and name:
-                self.protected.add(name)
+        return self._scope_operand(literal, workspace, deny is not None, allow[1] if allow else None)
+
+    def _scope_operand(self, literal, workspace, deny, function):
+        """Classify one operand, keeping unsupported patterns distinct from prose."""
+        operand = literal.strip("`'\"")
+        if deny and operand.endswith(("/*", "/**", "/")):
+            directory = relative_path(operand.rsplit("/", 1)[0])
+            if directory and re.fullmatch(_FILE, directory):
+                self.protected_dirs.add(directory)
                 return True
-            if allow and name:
-                explicit = path[1] or "/" in literal or allow[1] or PurePosixPath(name).suffix in _FILE_SUFFIXES
-                try:
-                    known_file = explicit or (workspace / name).is_file()
-                except OSError:
-                    known_file = False
-                if known_file and self._allow([name], allow[1]):
-                    return True
-                if not known_file and re.fullmatch(_SYMBOL, name):
-                    # A bare qualified function is not a filesystem permission.
-                    self.targets.add(name)
-                    return False
-        if allow or "." in literal:
+        path = _PATH.fullmatch(literal)
+        name = relative_path(path[2]) if path else None
+        if not name:
+            # Only complete path tokens are operands. A slash or version
+            # number in an ordinary business sentence is not a file grant.
+            if (function or not any(c.isspace() for c in literal)
+                    or re.search(r"[`*?\\]|\b[^\W\d][\w-]*\.[\w-]+", literal)):
+                self.ambiguous_scope = True
+            return False
+
+        # Classify before losing spelling information to path normalization.
+        # Neither "./module.ext" nor a quoted file grant denotes a Python API.
+        qualified = ("/" not in path[2] and (deny or not path[1])
+                     and not function and re.fullmatch(_SYMBOL, name)
+                     and PurePosixPath(name).suffix not in _FILE_SUFFIXES)
+        module = name.rpartition(".")[0].replace(".", "/") + ".py"
+        try:
+            known_file = (workspace / name).is_file()
+            known_module = qualified and (workspace / module).is_file()
+        except OSError:
             self.ambiguous_scope = True
+            return False
+        if qualified and not known_file:
+            # Unknown qualified names cannot grant automatic edits. A known
+            # module still bounds ordinary suggestions to the containing file.
+            if deny:
+                self.protected.update((module, name))
+            else:
+                self.targets.add(name)
+                if known_module and not self._allow([module]):
+                    self.ambiguous_scope = True
+            return False
+        if deny:
+            self.protected.add(name)
+            return True
+        if self._allow([name], function):
+            return True
+        self.ambiguous_scope = True
         return False
