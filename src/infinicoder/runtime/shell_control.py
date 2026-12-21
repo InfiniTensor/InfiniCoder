@@ -45,12 +45,13 @@ _HERE = re.compile(
 _WRAPPERS = {
     "env": ("iu:C:0", ("ignore-environment", "unset=", "chdir=", "null")),
     "timeout": ("vk:s:", ("verbose", "foreground", "preserve-status", "kill-after=", "signal=")),
-    "command": ("p", ()),
+    "command": ("pvV", ()),
     "nice": ("n:", ("adjustment=",)),
     "nohup": ("", ()),
 }
 _FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir"}
-_DYNAMIC = re.compile(r"[$*?\[]")
+_EXPANSION = re.compile(r"\$(?=[\w@*#?$!(){}\-])")
+_DYNAMIC = re.compile(_EXPANSION.pattern + r"|[*?]|\[.+\]")
 
 
 def _invocation(argv):
@@ -62,9 +63,11 @@ def _invocation(argv):
         if name not in _WRAPPERS:
             return name, args
         try:
-            _, argv = getopt.getopt(args, *_WRAPPERS[name])
+            options, argv = getopt.getopt(args, *_WRAPPERS[name])
         except getopt.GetoptError:
             return None
+        if name == "command" and any(flag in ("-v", "-V") for flag, _ in options):
+            return name, argv  # Query operands are names, not child commands.
         if name == "env":
             while argv and _ASSIGNMENT.match(argv[0]):
                 argv = argv[1:]
@@ -75,6 +78,8 @@ def _invocation(argv):
         # Check only consumed wrapper fields. Operands belong to the child.
         if any(_DYNAMIC.search(arg) for arg in args[:len(args) - len(argv)]):
             return None
+        if not argv and name == "env":
+            return name, []
     return None
 
 
@@ -84,7 +89,7 @@ def _reports_failure(argv):
     if not invocation:
         return False
     name, args = invocation
-    if name in _DATA_COMMANDS:
+    if name in _DATA_COMMANDS or name in ("[", "test", "command"):
         return True
     if name in _COMPOUND or name in _SHELLS or name in {
         "!", ".", "builtin", "eval", "exec", "set", "shopt", "source", "trap",
@@ -93,7 +98,8 @@ def _reports_failure(argv):
     if name == "find":
         # Only the batch form propagates a child failure to find's exit
         # status. Validate its child as a command, including nested wrappers.
-        if any("$" in arg for arg in args):
+        # A trailing regex anchor is literal even without quotes.
+        if any(_EXPANSION.search(arg) for arg in args):
             return False
         for i, arg in enumerate(args):
             if arg not in _FIND_ACTIONS:
