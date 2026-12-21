@@ -5,14 +5,13 @@ permissions, including for commands whose effects cannot be inferred here.
 """
 
 from dataclasses import dataclass, replace
-import json
 from pathlib import PurePosixPath
 import re
 import time
 
 from infinicoder.analysis.qualified_symbols import forwarding_chain
 from infinicoder.execution.native_delivery import source_bytes
-from infinicoder.verification.input_semantics import describes_io
+from infinicoder.runtime.edit_contract import EditContract, relative_path
 
 
 _PATH = r"[\w./-]+"
@@ -26,45 +25,6 @@ _SED = re.compile(rf"sed[ \t]+-i[ \t]+'[^'\n]+'[ \t]+{_DEST}")
 _INSTALL = re.compile(
     rf"""(?:cp|mv)[ \t]+(?:--[ \t]+)?(?P<q>['"]?)(?P<tmp>/tmp/{_PATH})(?P=q)[ \t]+{_DEST}"""
 )
-_FILE = r"[\w/-]+(?:\.[\w-]+)+"
-_INSTRUCTION = r"(?:^|[.!?;]\s+|\n)(?:please[ \t]+)?"
-_SCOPE_HEADER = (
-    _INSTRUCTION + r"(?:only (?:edit|modify|change)|(?:edit|modify|change) only|"
-    r"allowed scope:\s*([\w.]+) in)"
-)
-_ONLY = re.compile(
-    _SCOPE_HEADER +
-    rf"\s+([`'\"]?)((?:\./|/workspace/)?{_FILE})\2(?=\.?(?:\s*$|\s*\n)|\.\s)",
-    re.IGNORECASE,
-)
-_FILES = re.compile(r"(?im)(?:^|[.!?]\s+)allowed source paths:\s*(\[[^\]\n]{1,2048}\])")
-_DENY = _INSTRUCTION + r"(?:(?:do not|don't|never) (?:edit|modify|change)|keep)\s+"
-_PROTECTED = re.compile(
-    _DENY + rf"([`'\"]?)((?:\./|/workspace/)?{_FILE})\1"
-    r"(?:\s+(?:unchanged|read-only))?(?=\.?(?:\s*$|\s*\n)|\.\s)",
-    re.IGNORECASE,
-)
-_DENY_PATH = re.compile(_DENY + r"[`'\"]?[\w./-]+\.\w+", re.IGNORECASE)
-_TEST_EXCLUSION = re.compile(_DENY + r"(?:the )?tests(?=\.?\s*$|\.\s)", re.I | re.M)
-_PRESERVE = re.compile(
-    r"(?:^|[.!?;。！？；\n])\s*(?:please[ \t]+)?"
-    r"(?:(?:keep|preserve|do not (?:modify|change|alter))[ \t]+"
-    r"(?:(?:the|existing|original|public|function|method)[ \t]+)*"
-    r"(?:signatures?|interfaces?|wrappers?|adapters?|facades?|api)\b"
-    r"(?:[ \t]+(?:unchanged|intact))?"
-    r"|(?:保持|保留|不得修改|不要修改)(?:原有|已有|公开|公共|函数|方法)*(?:接口|转发层|入口|签名))"
-    r"(?=[ \t]*(?:[.!?;。！？；\n]|$))",
-    re.IGNORECASE,
-)
-
-
-def _relative(name):
-    path = PurePosixPath(name.removeprefix("/workspace/"))
-    if path.is_absolute() or not path.parts or ".." in path.parts:
-        return None
-    return str(path)
-
-
 def _staged_target(command, expected=None):
     """Recognize a single literal copy or move out of scratch space."""
     match = _INSTALL.fullmatch(command)
@@ -75,7 +35,7 @@ def _staged_target(command, expected=None):
         return None
     if match["path"].endswith("/") or match["path"].split("/")[-1] == ".":
         return None
-    return _relative(match["path"])
+    return relative_path(match["path"])
 
 
 def write_target(command):
@@ -83,7 +43,7 @@ def write_target(command):
     header, sep, body = command.strip().partition("\n")
     if not sep:
         match = _SED.fullmatch(header)
-        return _relative(match["path"]) if match else _staged_target(header)
+        return relative_path(match["path"]) if match else _staged_target(header)
     for pattern in _WRITES:
         match = pattern.fullmatch(header.rstrip())
         if match:
@@ -91,7 +51,7 @@ def write_target(command):
             # A trailing command does not cancel the first redirection. Reject
             # the entire action on conflict, never execute a selected fragment.
             if match["tag"] in lines:
-                target = _relative(match["path"])
+                target = relative_path(match["path"])
                 if target is not None:
                     return target
                 # Never scan the document body for commands. A staged write
@@ -99,54 +59,6 @@ def write_target(command):
                 tail = "\n".join(lines[lines.index(match["tag"]) + 1 :]).strip()
                 return _staged_target(tail, match["path"])
     return None
-
-
-def _instructions(task):
-    """Apply the same Markdown boundaries to grants and exclusions."""
-    text = re.sub(r"(?m)^[ \t]*(?:(?:[-*+>]|\d+[.)]|#{1,6})[ \t]+)*", "", task)
-    return re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
-
-
-def _source_scope(task, workspace):
-    """Accept explicit, unambiguous file declarations only as task guidance."""
-    groups = []
-    declarations = _ONLY.findall(task)
-    functions = [name for name, _, _ in declarations if name]
-    if (
-        len(declarations) != len(re.findall(_SCOPE_HEADER + r"\b", task, re.I))
-        or len(set(functions)) > 1
-        or len(functions) != len(re.findall(r"(?i)\ballowed scope:", task))
-        or len(_FILES.findall(task)) != len(re.findall(r"(?i)\ballowed source paths:", task))
-    ):
-        return None
-    for name, quote, literal in declarations:
-        # Preserve explicit path syntax before normalization. A bare dotted
-        # identifier without a file on disk might instead name a symbol.
-        if not name and not quote and re.fullmatch(r"\w+(?:\.\w+)+", literal):
-            try:
-                if not (workspace / literal).is_file():
-                    return None
-            except OSError:
-                return None
-        groups.append([literal])
-    for raw in _FILES.findall(task):
-        try:
-            groups.append(json.loads(raw))
-        except ValueError:
-            return None
-    # Absence is unrestricted guidance. Ambiguity must never broaden a
-    # declared edit boundary when the controller chooses a repair target.
-    scopes = set()
-    for paths in groups:
-        if not isinstance(paths, list) or not paths or any(not isinstance(p, str) for p in paths):
-            return None
-        normalized = frozenset(_relative(p) for p in paths)
-        if any(not path or not re.fullmatch(_FILE, path) for path in normalized):
-            return None
-        scopes.add(tuple(sorted(normalized)))
-    if len(scopes) > 1:
-        return None
-    return next(iter(scopes), ()), functions[0] if functions else None
 
 
 @dataclass(frozen=True)
@@ -165,48 +77,17 @@ class NativeEditReview:
         self.workspace = workspace
         self.deadline = deadline
         self.directories = tuple(spec.allowed_paths)
-        instructions = _instructions(spec.task)
-        scope = _source_scope(instructions, workspace)
-        protected = [_relative(path) for _, path in _PROTECTED.findall(instructions)]
-        self.ambiguous_scope = (
-            scope is None or None in protected or len(protected) != len(_DENY_PATH.findall(instructions))
-        )
-        self.sources, self.function = scope or ((), None)
-        self.protect_tests = bool(_TEST_EXCLUSION.search(instructions))
-        self.protected = frozenset(path for path in protected if path is not None)
+        self.contract = EditContract.parse(spec.task, workspace)
+        self.ambiguous_scope = self.contract.ambiguous_scope
+        self.sources = self.contract.sources if not self.ambiguous_scope else ()
+        self.function = self.contract.function
+        self.protect_tests = self.contract.protect_tests
+        self.protected = frozenset(self.contract.protected)
         self.artifacts = tuple(spec.required_artifacts)
-        self.entries = ()
-        self.preserve_interfaces = bool(_PRESERVE.search(instructions))
-        if self.preserve_interfaces:
-            self.entries = tuple(
-                dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b", spec.task))
-            )[:12]
+        self.preserve_interfaces = self.contract.preserve_interfaces
+        self.entries = self.contract.entries() if self.preserve_interfaces else ()
         self.events = []
         self.advised = set()
-
-    def covers_instruction(self, text, entry):
-        """Only understood declarations can accompany an executable example.
-
-        A recognized fragment inside free prose is useful for hints, but it
-        cannot rule out additional setup or a conflicting edit boundary.
-        """
-        instructions = _instructions(text).strip()
-        for sentence in re.split(r"(?<=\.)[ \t]+", instructions):
-            clause = sentence.removesuffix(".")
-            if self.sources and (_ONLY.fullmatch(clause) or _FILES.fullmatch(clause)):
-                continue
-            if self.protected and _PROTECTED.fullmatch(clause):
-                continue
-            if self.preserve_interfaces and _PRESERVE.fullmatch(clause):
-                continue
-            if re.fullmatch(r"(?i:fix|implement) " + re.escape(entry), clause):
-                continue
-            if describes_io(clause):
-                continue
-            if self.protect_tests and _TEST_EXCLUSION.fullmatch(clause):
-                continue
-            return False
-        return True
 
     def _protected(self, path):
         if path in self.protected:

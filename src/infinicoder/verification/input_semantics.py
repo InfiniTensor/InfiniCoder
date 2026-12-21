@@ -17,8 +17,14 @@ _DESCRIPTION = re.compile(
 _IMMUTABLE = re.compile(r"do not mutate (?:arguments|inputs)|no (?:input )?mutation", re.I)
 
 
+_DOMAIN = re.compile(
+    r"(?:negative|positive|empty|zero|duplicate|nonnegative) (?:inputs?|values?|numbers?|items?) "
+    r"(?:is|are) (?:allowed|supported|valid)", re.I,
+)
+
+
 def describes_io(clause):
-    return bool(_DESCRIPTION.fullmatch(clause) or _IMMUTABLE.fullmatch(clause))
+    return any(pattern.fullmatch(clause) for pattern in (_DESCRIPTION, _IMMUTABLE, _DOMAIN))
 
 
 def _stream_probes(task, parameters):

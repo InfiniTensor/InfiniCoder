@@ -112,7 +112,10 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(len(review.cases), 1)
         for path in ("layout.py", "./layout.py", "`layout.py`"):
             self.assertIsNone(self.review(task.format(path)))
-        for restriction in ("- Only edit layout.py.", "Do not modify `totals.py`."):
+        for restriction in (
+            "- Only edit layout.py.", "- [ ] Only edit layout.py.", "*Only edit layout.py.*",
+            "Do not modify `totals.py`.", "Constraint: Do not modify totals.py.",
+        ):
             self.assertIsNone(self.review(f"Fix layout.size. Preserve interfaces.\n{restriction}"))
         for new_path in ("config.toml", "./config.toml", "assets/settings.cfg"):
             self.assertIsNone(self.review(f"Only edit {new_path}. Preserve interfaces. Fix layout.size."))
@@ -627,6 +630,13 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertEqual(len(review.cases), 1)
 
     def test_stateful_examples_require_complete_setup_and_stable_bindings(self):
+        example = "assert totals.size([1]) == 1"
+        declaration = "Implement `totals.size(values)`. Keep totals.size compatible with existing callers."
+        regular = self.review(f"{declaration}\n{example}\n# Negative values are allowed.\n{example}")
+        self.assertEqual(len(regular.cases), 2)
+        self.assertFalse(regular.omissions)
+        legacy = self.review(f'{declaration}\nold = """\n{example}\n"""')
+        self.assertFalse(legacy.cases)
         literal = self.review("Only edit totals.py. Count customers' items.\nassert totals.size(r'abc') == 3")
         self.assertEqual(literal.cases[0]["args"], ["abc"])
         self.assertIn("unverified_instruction", literal.omissions)

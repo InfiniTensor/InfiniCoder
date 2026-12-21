@@ -85,13 +85,9 @@ def locate_target(review, task):
             scoped = BehaviorTarget(
                 ((path, name, sha256(raw)),), None, function_scope(raw, name)
             )
-        entries = list(review.entries)
-        if review.sources or review.directories:
-            # A literal assertion can name the entry even without a separate
-            # instruction to preserve interfaces.
-            entries.extend(re.findall(r"(?m)^\s*assert\b[ \t(]*(\w+(?:\.\w+)+)\s*\(", task))
+        entries = review.contract.entries() if review.sources or review.directories else review.entries
         matches = []
-        for entry in list(dict.fromkeys(entries))[:12]:
+        for entry in entries:
             boundary = scoped.chain[-1][:2] if scoped else None
             chain = forwarding_chain(entry, read, stop_at=boundary)
             if not chain:
@@ -162,10 +158,14 @@ class BehaviorReview:
                 return data
 
             try:
+                contract = review.contract
+                bound.omissions.update(contract.omissions)
+                if contract.targets - {target.entry}:
+                    bound.omissions.add("conflicting_entry")
                 bound.cases, bound.origins, bound.hashes = public_examples(
-                    request.spec.task, target.entry, None, read,
+                    contract.statements, target.entry, None, read,
                     signature=target.signature if target.preserve_signature else None,
-                    omissions=bound.omissions, instruction=review.covers_instruction,
+                    omissions=bound.omissions,
                 )
                 required_keywords = any(
                     p.kind == Parameter.KEYWORD_ONLY and p.default is Parameter.empty

@@ -139,7 +139,7 @@ def _public_tests(tree, entry, omissions):
             omissions.add("unsupported_test_body")
 
 
-def _task_statements(task, omissions):
+def task_statements(task, omissions):
     """Keep Python continuations together, including setup between prose and assertions."""
     lines = task.splitlines(keepends=True)
     start = 0
@@ -148,7 +148,8 @@ def _task_statements(task, omissions):
         # in prose must not rewrite a literal or consume the next assertion.
         end = start + 1
         line = lines[start].strip()
-        if not line.startswith("#") and (line.endswith("\\") or any(c in line for c in "([{")):
+        multiline = '"""' in line or "'''" in line
+        if not line.startswith("#") and (multiline or line.endswith("\\") or any(c in line for c in "([{")):
             source = iter(lines[start:])
             try:
                 for token in tokenize.generate_tokens(lambda: next(source, "")):
@@ -160,13 +161,16 @@ def _task_statements(task, omissions):
                         end = start + token.end[0]
                         break
             except (tokenize.TokenError, IndentationError):
+                if multiline:
+                    omissions.add("incomplete_statement")
+                    return
                 if re.match(r"(?:assert\b|[\w.]+\s*\()", line):
                     omissions.add("incomplete_statement")
         yield start + 1, "".join(lines[start:end])
         start = end
 
 
-def public_examples(task, entry, parameters, read, *, signature=None, omissions=None, instruction=None):
+def public_examples(statements, entry, parameters, read, *, signature=None, omissions=None):
     """Use explicit task assertions and tests designated by a public tests line."""
     cases = []
     origins = []
@@ -187,34 +191,20 @@ def public_examples(task, entry, parameters, read, *, signature=None, omissions=
         origins.append(dict(source=source, line=line))
 
     files = 0
-    interrupted = False
-    for number, statement in _task_statements(task, omissions):
+    for number, statement in statements:
         text = statement.strip()
-        if not text:
-            continue
         if re.match(r"assert\b", text):
             if statement[:1].isspace():
                 omissions.add("nested_assertion")
-            if interrupted:
-                # Skipping intervening setup, calls or separate example blocks
-                # would invent a new stateful test sequence.
-                omissions.add("interrupted_sequence")
             try:
-                statements = ast.parse(text).body
+                nodes = ast.parse(text).body
             except SyntaxError:
                 omissions.add("unsupported_assertion")
                 continue
-            if len(statements) == 1:
-                add(statements[0], entry, "task", number)
+            if len(nodes) == 1:
+                add(nodes[0], entry, "task", number)
             else:
                 omissions.add("compound_assertion")
-            continue
-        interrupted = bool(cases)
-        # Positive coverage is required for every non-example statement.
-        # Unparsed prose may carry setup, state or an additional restriction.
-        if not re.match(r"Public tests?\s*:", text, re.I):
-            if instruction is None or not instruction(text, entry):
-                omissions.add("unverified_instruction")
             continue
         match = re.fullmatch(r"(?i:Public tests?)\s*:\s*(tests/(?:\w+/)*test_\w+\.py)", text)
         if not match:
