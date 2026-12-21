@@ -132,7 +132,7 @@ class ShellWorkbench:
                     "infinicoder.tools.code_workbench_worker",
                     str(config_file.resolve()),
                 ],
-                cwd=self.scratch,
+                cwd=self.client_directory,
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -162,7 +162,7 @@ class ShellWorkbench:
             if self.process.poll() is not None:
                 raise RuntimeError("task source-tool process exited during initialization")
             self.available = True
-            socket_info = (self.scratch / ".ic-code.sock").lstat()
+            socket_info = (self.client_directory / ".ic-code.sock").lstat()
             self.socket_identity = (socket_info.st_dev, socket_info.st_ino)
             self._log(dict(event="worker_ready", pid=self.process.pid))
         except BaseException:
@@ -423,7 +423,7 @@ class ShellWorkbench:
         for stream in (self.process.stdin, self.process.stdout, self.stderr):
             if not self.broker.is_alive() or stream is self.stderr:
                 stream.close()
-        address = self.scratch / ".ic-code.sock"
+        address = self.client_directory / ".ic-code.sock"
         try:
             info = address.lstat()
             if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == self.socket_identity:

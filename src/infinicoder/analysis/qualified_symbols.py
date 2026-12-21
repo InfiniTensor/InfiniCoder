@@ -6,7 +6,10 @@ multiple source roots remain ambiguous. Every hop carries a source location.
 
 import ast
 import hashlib
+import io
+from inspect import Parameter, Signature
 import re
+import tokenize
 
 
 def module_names(path, paths):
@@ -198,7 +201,10 @@ def _stable_function(tree, qualname):
     if len(selected) != 1:
         return None
     function = selected[0]
+    return function if _unique_binding(tree, qualname, function) else None
 
+
+def _unique_binding(tree, qualname, definition):
     # Reassignments/conditional definitions of the function's global binding
     # invalidate the otherwise simple-looking forwarding declaration.
     class Rebindings(ast.NodeVisitor):
@@ -225,11 +231,67 @@ def _stable_function(tree, qualname):
 
     check = Rebindings()
     for node in tree.body:
-        if node is not function:
+        if node is not definition:
             check.visit(node)
-    if check.rebound:
-        return None
-    return function
+    return not check.rebound
+
+
+def _default_key(tree, function, value):
+    """Only literal defaults and unambiguous module constants can be frozen."""
+    if value is None:
+        return Parameter.empty
+    if isinstance(value, ast.Name):
+        for stmt in tree.body:
+            if stmt is function:
+                break
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                target = stmt.target
+            else:
+                continue
+            if isinstance(target, ast.Name) and target.id == value.id and _unique_binding(tree, value.id, stmt):
+                # A unique binding does not preclude mutating its contents.
+                if any(isinstance(n, (ast.List, ast.Dict, ast.Set, ast.Call)) for n in ast.walk(stmt.value)):
+                    raise ValueError("mutable default binding")
+                value = stmt.value
+                break
+    # Never evaluate code or compare two unresolved default expressions by name.
+    ast.literal_eval(value)
+    return ast.dump(value)
+
+
+def public_signature(chain, read):
+    """Skip re-exports, then freeze the first callable without evaluating defaults."""
+    for path, name, _ in chain:
+        tree = ast.parse(read(path))
+        node = _stable_function(tree, name)
+        if node is None:
+            continue
+        args = node.args
+        if node.decorator_list or args.vararg:
+            return None
+        positional = args.posonlyargs + args.args
+        names = [a.arg for a in positional + args.kwonlyargs]
+        if len(names) > 12 or sum(map(len, names)) > 300:
+            return None
+        defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
+        kinds = (
+            [Parameter.POSITIONAL_ONLY] * len(args.posonlyargs)
+            + [Parameter.POSITIONAL_OR_KEYWORD] * len(args.args)
+            + [Parameter.KEYWORD_ONLY] * len(args.kwonlyargs)
+        )
+        try:
+            parameters = [
+                Parameter(key, kind, default=_default_key(tree, node, value))
+                for key, kind, value in zip(names, kinds, defaults + args.kw_defaults)
+            ]
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if args.kwarg:
+            parameters.append(Parameter(args.kwarg.arg, Parameter.VAR_KEYWORD))
+        return Signature(parameters)
+    return None
 
 
 def _forward_target(source, path, qualname):
@@ -286,6 +348,48 @@ def _forward_target(source, path, qualname):
         kind="identity_argument_forwarder",
         binding=callee,
     )
+
+
+def forwarding_chain(name, read_source, *, stop_at=None):
+    """Trace a simple dotted entry against current, caller-readable Python files.
+
+    This small on-demand view deliberately ignores alternate import roots and
+    dynamic imports. Return no advice on ambiguous bindings or incomplete reads.
+    """
+    chain = []
+    seen = set()
+    for _ in range(24):
+        if name in seen or len(name) > 256 or not re.fullmatch(r"\w+(?:\.\w+)+", name):
+            return ()
+        seen.add(name)
+        module, _, symbol = name.rpartition(".")
+        path = module.replace(".", "/") + ".py"
+        try:
+            raw = read_source(path)
+            if len(raw) > 65536:
+                return ()
+            source = raw.decode("utf-8-sig")
+            tree = ast.parse(source)
+            function = _stable_function(tree, symbol)
+            if function and function.decorator_list:
+                return ()
+            if function and stop_at == (path, symbol):
+                # The scoped function is the edit boundary even if it calls
+                # a dependency whose source is outside the project.
+                chain.append((path, symbol, hashlib.sha256(raw).hexdigest()))
+                return tuple(chain)
+            hop = (
+                _forward_target(source, path, symbol)
+                if function
+                else _bindings(source, path).get(symbol)
+            )
+        except (OSError, ValueError, SyntaxError, RecursionError, OverflowError):
+            return ()
+        chain.append((path, symbol, hashlib.sha256(raw).hexdigest()))
+        if hop is None:
+            return tuple(chain) if function else ()
+        name = hop["target"]
+    return ()
 
 
 def resolve(index, name, follow_forwarders=False):
@@ -358,3 +462,61 @@ def resolve(index, name, follow_forwarders=False):
 def anchors(index, query):
     names = list(dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", query)))[:12]
     return [resolve(index, name, follow_forwarders=True) for name in names]
+
+
+def function_scope(raw, name):
+    """Fingerprint a Python body and preserve source outside it, including comments."""
+    current = ast.parse(raw)
+    for component in name.split("."):
+        matches = [
+            n for n in current.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and n.name == component
+        ]
+        if len(matches) != 1:
+            raise ValueError("ambiguous scope")
+        current = matches[0]
+    if isinstance(current, ast.ClassDef):
+        raise ValueError("not a function")
+    # AST statements omit comments and start after any decorators. Locate
+    # the suite separator in tokens, retaining the exact signature bytes.
+    # Token columns and AST offsets refer to decoded text. Work in that
+    # coordinate system and bind the original encoding prefix separately.
+    text = raw.decode("utf-8-sig")
+    encoding_prefix = raw[:len(raw) - len(text.encode())]
+    lines = text.encode().splitlines(keepends=True)
+    depth = 0
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.start[0] < current.lineno or token.type != tokenize.OP:
+            continue
+        if token.string in "([{":
+            depth += 1
+        elif token.string in ")]}":
+            depth -= 1
+        elif token.string == ":" and depth == 0:
+            row, col = token.end
+            offset = len(token.line[:col].encode())
+            if current.returns and (row, offset) <= (
+                current.returns.end_lineno, current.returns.end_col_offset
+            ):
+                continue
+            prefix = encoding_prefix + b"".join(lines[:row - 1]) + lines[row - 1][:offset]
+            break
+    else:
+        raise ValueError("missing suite separator")
+
+    # Trailing comments indented inside the suite belong to the body.
+    # A dedented comment is outside even though tokenize delays DEDENT.
+    end = current.end_lineno
+    header = lines[current.lineno - 1].expandtabs()
+    indent = len(header) - len(header.lstrip())
+    for i in range(end, len(lines)):
+        line = lines[i].expandtabs()
+        if not line.strip():
+            continue
+        if not line.lstrip().startswith(b"#") or len(line) - len(line.lstrip()) <= indent:
+            break
+        end = i + 1
+    suffix = b"".join(lines[end:])
+    body = ast.dump(ast.Module(body=current.body, type_ignores=[]))
+    return hashlib.sha256(body.encode()).hexdigest(), hashlib.sha256(prefix.rstrip() + b"\0" + suffix).hexdigest()

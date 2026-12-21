@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from infinicoder.analysis.code_context import CodeIndex
 from infinicoder.memory.source.source_question_action import (
@@ -196,6 +198,22 @@ class SourceQuestionActionTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "budget_limited")
         self.assertEqual(result["records"], [])
+
+    def test_scratch_question_rejects_changes_during_read(self):
+        payload = self.folder / "question.txt"
+        question = b"impl.py::compute"
+        payload.write_bytes(question)
+        original = os.fstat
+
+        def change_after_open(fd):
+            metadata = original(fd)
+            if metadata.st_size == len(question):
+                payload.write_bytes(b"other.py::compute")
+            return metadata
+
+        with patch("os.fstat", side_effect=change_after_open):
+            with self.assertRaisesRegex(ValueError, "changed during reading"):
+                question_file("/tmp/task-scratch/question.txt", self.folder)
 
     def test_current_input_limit_is_separate_from_actual_answer_count(self):
         self.write("impl.py", "def compute(x):\n    return x\n")

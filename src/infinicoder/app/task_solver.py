@@ -1,12 +1,18 @@
 """Task-oriented selection over existing execution cores, without another agent loop."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 from pathlib import Path
+import sys
 import time
 
-from infinicoder.runtime.agent_execution import CoreBudget, UnsupportedCore
+from infinicoder.runtime.agent_execution import (
+    CoreBudget,
+    NativeLoopPolicy,
+    UnsupportedCore,
+    validate_observation_path,
+)
 from infinicoder.models.budget import ModelProfile
 from infinicoder.routing.profiles import route_task
 from infinicoder.planning.task_contract import validate_task_spec
@@ -19,6 +25,8 @@ class SolvePolicy:
     context: str = "auto"
     planning: str = "auto"
     enhancements: bool = True
+    verify_analogies: bool = False
+    delivery_path: str | None = None
 
     def __post_init__(self):
         choices = dict(
@@ -32,6 +40,14 @@ class SolvePolicy:
                 raise ValueError("unsupported " + name)
         if type(self.enhancements) is not bool:
             raise ValueError("enhancements must be boolean")
+        if type(self.verify_analogies) is not bool:
+            raise ValueError("verify_analogies must be boolean")
+        if self.delivery_path is not None:
+            validate_observation_path(self.delivery_path)
+            if self.backend != "native":
+                raise UnsupportedCore("single-file delivery requires Native")
+        if self.verify_analogies and (self.backend != "native" or not self.enhancements):
+            raise UnsupportedCore("source analogies require Native enhancements")
         if self.backend == "runtime" and (
             self.context == "task" or self.planning != "auto" or not self.enhancements
         ):
@@ -48,6 +64,7 @@ MODULES = {
     "implementation_worker": "Existing file/function implementation mode",
     "operator_compiler": "Restricted source-derived operator proposal",
     "public_feedback": "Caller-bound public checks available during coding",
+    "source_analogies": "Test local Python expression alternatives against public cases",
     "final_acceptance": "Independent caller-bound final acceptance",
     "performance": "Externally measured optimization (advanced explicit contract)",
     "fusion_expert": "Experimental linear/GELU expert",
@@ -57,13 +74,50 @@ MODULES = {
 }
 
 
-def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=(), budget=None):
+def _implementation_paths(paths, policy):
+    watched = tuple(dict.fromkeys(paths))
+    if not watched and policy.delivery_path is not None:
+        return (policy.delivery_path,)
+    return watched
+
+
+def inspect_task(
+    spec,
+    workspace,
+    *,
+    policy=None,
+    source_paths=(),
+    plan_paths=(),
+    budget=None,
+    implementation_paths=(),
+    public_check_script=None,
+    check_script=None,
+    state_dir=None,
+    python_environment=None,
+):
     """Pure selection: no model, tokenizer, checker, write, or task execution."""
     policy = policy or SolvePolicy()
     if not isinstance(policy, SolvePolicy):
         raise TypeError("SolvePolicy required")
     validate_task_spec(spec)
     budget = budget or CoreBudget(30, 600, 180)
+    watched = _implementation_paths(implementation_paths, policy)
+    source_paths = tuple(dict.fromkeys((*watched, *source_paths)))
+    if policy.backend == "runtime":
+        if source_paths or plan_paths:
+            raise UnsupportedCore("Runtime uses TaskSpec scope and planning, not Native paths")
+        if bool(check_script) != bool(public_check_script):
+            raise ValueError("Runtime script recipe requires public feedback and independent final")
+        if check_script and spec.checks:
+            raise UnsupportedCore("Runtime script recipe cannot be combined with TaskSpec.checks")
+    else:
+        for path in (*source_paths, *plan_paths):
+            if not (policy.verify_analogies and path in watched):
+                validate_observation_path(path)
+        if policy.context == "task" and not watched:
+            raise ValueError("task memory requires explicit implementation_paths")
+        if public_check_script and not watched and not policy.verify_analogies:
+            raise ValueError("public checks require observed implementation paths")
     route = route_task(spec, workspace, policy.domain)
     if policy.backend == "native" and any(
         (
@@ -77,6 +131,15 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
     ):
         raise UnsupportedCore("Native cannot preserve these TaskSpec fields; select Runtime")
     scoped = bool(spec.allowed_paths)
+    if policy.delivery_path is not None:
+        from infinicoder.execution.native_delivery import source_bytes
+
+        targets = (*watched, *plan_paths, *spec.required_artifacts)
+        if scoped or any(path != policy.delivery_path for path in targets):
+            raise UnsupportedCore("delivery requires a single unscoped Native target")
+        source_bytes(workspace, policy.delivery_path)
+    if scoped and policy.verify_analogies:
+        raise UnsupportedCore("source analogies do not support scoped Native execution")
     if policy.backend == "native" and any(not p.endswith("/") for p in spec.allowed_paths):
         raise UnsupportedCore(
             "Native scopes require existing directory prefixes; exact-file contracts use Runtime"
@@ -101,6 +164,7 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
             else "cpu-auto"
         )
     selected = dict(
+        source_analogies=policy.verify_analogies,
         source_memory=policy.context != "off" if policy.backend == "runtime" else False,
         task_memory=policy.backend == "native" and policy.context == "task",
         domain_workflow=route.profile in ("operator", "framework")
@@ -163,6 +227,39 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
             delivered=None,
             outcome="not_run",
         )
+    if policy.backend == "native":
+        from infinicoder.execution.native_cpu import cpu_mounts, validate_cpu_script
+
+        mounts = cpu_mounts(Path(python_environment or sys.prefix).resolve())
+        for key, script, reason in (
+            ("public_feedback", public_check_script, "caller_public_check"),
+            ("final_acceptance", check_script, "independent_check_script"),
+        ):
+            if script is None:
+                modules[key].update(selected=False, reason="not_supplied")
+                continue
+            try:
+                validate_cpu_script(script, workspace, state_dir, mounts)
+                if (
+                    key == "public_feedback"
+                    and check_script
+                    and Path(script).samefile(check_script)
+                ):
+                    raise UnsupportedCore("public and independent scripts must be distinct")
+            except (ValueError, OSError) as exc:
+                modules[key].update(selected=False, reason=str(exc))
+            else:
+                modules[key].update(selected=True, reason=reason)
+    if policy.verify_analogies:
+        from infinicoder.search.analogy_repair import validate_repair_inputs
+
+        try:
+            validate_repair_inputs(workspace, watched)
+            for key in ("public_feedback", "final_acceptance"):
+                if not modules[key]["selected"]:
+                    raise UnsupportedCore(f"{key} required ({modules[key]['reason']})")
+        except (ValueError, OSError) as exc:
+            modules["source_analogies"].update(selected=False, reason=str(exc))
     text = spec.task.lower()
     operation = (
         "optimize"
@@ -176,6 +273,8 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
         operation=operation,
         reasons=list(route.reasons),
         native_profile=native_profile,
+        loop_policy=asdict(NativeLoopPolicy() if policy.enhancements else NativeLoopPolicy.baseline())
+        if native_profile else None,
         modules=modules,
         native_selection=native_selection,
         task_sha256=hashlib.sha256(json.dumps(asdict(spec), sort_keys=True).encode()).hexdigest(),
@@ -190,9 +289,9 @@ def inspect_task(spec, workspace, *, policy=None, source_paths=(), plan_paths=()
 def _write_report(state_dir, report):
     path = Path(state_dir) / "capabilities.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".next")
-    temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    from infinicoder.execution.workspace_tools import write_run_record
+
+    write_run_record(path, report)
 
 
 def _finish_report(state_dir, report):
@@ -252,17 +351,25 @@ def solve(
         and any((state_dir / name).exists() for name in ("state.json", "capabilities.json"))
     ):
         raise ValueError("existing Runtime session; use resume with the original configuration")
-    if policy.backend == "runtime" and (source_paths or implementation_paths):
-        raise UnsupportedCore(
-            "Runtime uses TaskSpec scope and its index; Native source path declarations are not consumed"
-        )
-    watched = tuple(dict.fromkeys(implementation_paths))
+    watched = _implementation_paths(implementation_paths, policy)
     readable = tuple(dict.fromkeys((*watched, *source_paths)))
     report = inspect_task(
-        spec, workspace, policy=policy, source_paths=readable, plan_paths=plan_paths, budget=budget
+        spec,
+        workspace,
+        policy=policy,
+        source_paths=readable,
+        plan_paths=plan_paths,
+        budget=budget,
+        implementation_paths=watched,
+        public_check_script=public_check_script,
+        check_script=check_script,
+        state_dir=state_dir,
+        python_environment=python_environment,
     )
     report.update(version=__version__, model=model_config.model, context=asdict(model_profile))
     modules = report["modules"]
+    if policy.verify_analogies and not modules["source_analogies"]["selected"]:
+        raise UnsupportedCore(modules["source_analogies"]["reason"])
     started = time.monotonic()
     started_at = time.time()
     if policy.backend == "native":
@@ -274,8 +381,6 @@ def solve(
             )
         if not tokenizer_path or not check_script:
             raise ValueError("Native requires tokenizer_path and an independent check_script")
-        if policy.context == "task" and not watched:
-            raise ValueError("task memory requires explicit implementation_paths")
         from infinicoder.app.native_api import create_cpu_request, run_native
         from infinicoder.runtime.extensions.native_capability_pipeline import (
             CapabilityPipelinePolicy,
@@ -308,7 +413,30 @@ def solve(
                     planning=policy.planning,
                 ),
             )
-        request = create_cpu_request(spec, workspace, state_dir, **options)
+        observer = None
+
+        def build_request(root):
+            nonlocal observer
+            current = create_cpu_request(spec, root, state_dir, **options)
+            observer = current.context_adapter
+            if policy.verify_analogies:
+                from infinicoder.search.analogy_repair import AnalogyRepair
+
+                current = replace(
+                    current,
+                    analogy_repair=AnalogyRepair(
+                        watched[0], current.acceptance_adapter.probe_source
+                    ),
+                )
+            return replace(current, loop_policy=NativeLoopPolicy(**report["loop_policy"]))
+
+        request = build_request(workspace)
+        if policy.delivery_path is not None:
+            request = replace(
+                request,
+                delivery_path=policy.delivery_path,
+                draft_factory=build_request,
+            )
         execution = getattr(request.execution_adapter, "execution", request.execution_adapter)
         runtime_path = execution.runtime
         report["execution_environment"] = dict(
@@ -318,11 +446,6 @@ def solve(
             if (runtime_path / "pyvenv.cfg").is_file()
             else None,
         )
-        modules["final_acceptance"].update(selected=True, reason="independent_check_script")
-        modules["public_feedback"].update(
-            selected=public_check_script is not None,
-            reason="caller_public_check" if public_check_script else "not_supplied",
-        )
         # Report only after complete contract validation; invalid calls must not create state.
         from infinicoder.runtime.agent_execution import validate_native_request
 
@@ -330,6 +453,13 @@ def solve(
         _write_report(state_dir, report)
         try:
             outcome = run_native(request)
+            if policy.verify_analogies:
+                search = outcome.native_result.get("analogy_repair", {})
+                modules["source_analogies"].update(
+                    activated=bool(search.get("attempts")),
+                    delivered=search.get("status") == "delivered",
+                    outcome=search.get("status", "not_run"),
+                )
             report.update(
                 status="completed",
                 success=outcome.success,
@@ -341,7 +471,6 @@ def solve(
                 activated=outcome.final_acceptance is not None,
                 outcome="passed" if outcome.success else "failed_or_not_run",
             )
-            observer = request.context_adapter
             for name, records in (
                 ("source_memory", getattr(observer, "records", ())),
                 ("task_memory", getattr(getattr(observer, "working_memory", None), "records", ())),
@@ -377,15 +506,9 @@ def solve(
         finally:
             report["wall_seconds"] = time.monotonic() - started
             _finish_report(state_dir, report)
-    if plan_paths:
-        raise UnsupportedCore(
-            "Runtime preserves TaskSpec planning; Native plan_paths are not consumed"
-        )
     script_checks = None
     if check_script or public_check_script:
-        if not (check_script and public_check_script):
-            raise ValueError("Runtime script recipe requires public feedback and independent final")
-        if spec.checks or resume or allow_commands:
+        if resume or allow_commands:
             raise UnsupportedCore(
                 "Runtime script recipe requires a fresh task without TaskSpec.checks or model commands"
             )

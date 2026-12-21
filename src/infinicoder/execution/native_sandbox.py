@@ -5,14 +5,15 @@ fresh, task-private persistent scratch mount and a shared command time limit.
 It does not mount a verifier, change networking or export scratch as source.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import math
 from pathlib import Path
 import time
 
-from infinicoder.runtime.agent_execution import UnsupportedCore
+from infinicoder.runtime.agent_execution import CoreDeadline, UnsupportedCore
+from infinicoder.runtime.shell_control import checked_shell_command
 from infinicoder.execution.workspace_tools import run_process
 
 
@@ -49,6 +50,10 @@ class NativeSandboxExecution:
     identity = "native_sandbox_v1_scratch_1800_remaining"
     command_limit = 1800
     candidate_branch_capability = "fresh_scratch_readonly_historical_A_v1"
+
+    def command_argv(self, argv):
+        """Apply launch limits after all namespace bindings have been checked."""
+        return argv
 
     def __init__(
         self,
@@ -112,7 +117,7 @@ class NativeSandboxExecution:
         self.validate(request)
         self.scratch.mkdir(mode=0o700)
         scratch = self.scratch.resolve()
-        workspace = Path(request.workspace).resolve()
+        original_workspace = workspace = Path(request.workspace).resolve()
         builder = self.sandbox_argv
         log = Path(request.state_dir) / "native-execution.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -123,6 +128,40 @@ class NativeSandboxExecution:
             history_archive = None
             candidate_branch = None
             behavior_plan_evidence = None
+            repair_checkpoint = None
+            delivery_checkpoint = None
+
+            @contextmanager
+            def bind_repair(inner, draft, checkpoint):
+                """Keep the original command budget and log while editing a private copy."""
+                nonlocal workspace
+                state = Path(request.state_dir).resolve()
+                if (
+                    self.task_environment != "command-private"
+                    or workspace != original_workspace
+                    or draft.parent.parent != state
+                    or not draft.parent.name.startswith("repair-")
+                    or draft.name != "source"
+                    or not draft.is_dir()
+                    or draft.resolve() != draft
+                    or any(
+                        x is not None
+                        for x in (
+                            inner.candidate_branch,
+                            inner.code_client,
+                            inner.history_archive,
+                            inner.behavior_plan_evidence,
+                        )
+                    )
+                ):
+                    raise UnsupportedCore("expected an isolated task-owned repair checkout")
+                original, workspace = workspace, draft
+                inner.repair_checkpoint = checkpoint
+                try:
+                    yield
+                finally:
+                    inner.repair_checkpoint = None
+                    workspace = original
 
             def implementation_workspace_binding(inner):
                 """Describe the same live source mount used by ordinary commands.
@@ -270,7 +309,9 @@ class NativeSandboxExecution:
                     or not directory.is_dir()
                     or not callable(action_environment)
                     or any(p.is_symlink() for p in (directory, *directory.parents))
-                    or {p.name for p in directory.iterdir()} != {"ic-code"}
+                    or {p.name for p in directory.iterdir()} != {"ic-code", ".ic-code.sock"}
+                    or not (directory / ".ic-code.sock").is_socket()
+                    or (directory / ".ic-code.sock").is_symlink()
                     or not (directory / "ic-code").is_file()
                     or (directory / "ic-code").is_symlink()
                 ):
@@ -299,7 +340,18 @@ class NativeSandboxExecution:
                     )
                 if cwd not in ("", str(workspace)):
                     raise UnsupportedCore("native sandbox cwd is the bound candidate workspace")
-                command = ["/bin/bash", "-c", action.get("command", "")]
+                # A later successful command must not hide an unhandled
+                # producer failure when a write can become a checkpoint.
+                checkpoint = inner.repair_checkpoint or inner.delivery_checkpoint
+                guarded = checkpoint is not None
+                if guarded and not checked_shell_command(action.get("command", "")):
+                    return dict(
+                        output="Use separate foreground commands, checked pipelines or a quoted here-document.",
+                        returncode=2,
+                        exception_info="unverified shell command",
+                    )
+                options = ["-e", "-o", "pipefail"] if guarded else []
+                command = ["/bin/bash", *options, "-c", action.get("command", "")]
                 argv = list(builder(workspace, command))
                 if len(argv) <= len(command) or argv[-len(command) :] != command:
                     raise UnsupportedCore("sandbox builder must append the exact command argv")
@@ -369,11 +421,16 @@ class NativeSandboxExecution:
                 started = time.monotonic()
                 record = dict(
                     command_sha256=hashlib.sha256(command[-1].encode()).hexdigest(),
+                    guarded_write=guarded,
                     command_limit=NativeSandboxExecution.command_limit,
                     effective_timeout=limit,
                     remaining_at_start=remaining,
                     scratch=str(active_scratch),
                 )
+                if getattr(self, "command_address_space_bytes", None) is not None:
+                    record["command_address_space_bytes"] = self.command_address_space_bytes
+                if workspace != original_workspace:
+                    record["behavior_repair"] = True
                 if self.task_environment == "task-private":
                     record["task_environment"] = "task-private;temporary files persist;fresh shell"
                 if inner.candidate_branch is not None:
@@ -388,23 +445,34 @@ class NativeSandboxExecution:
                     )
                 try:
                     # Launch only the validated sandbox argv, without a host shell.
-                    process = run_process(
-                        argv,
-                        cwd=str(workspace),
-                        timeout=limit,
-                        env=inner.config.env,
-                        max_output=64 * 1024 * 1024,
-                    )
-                    result = dict(
-                        output=process.output,
-                        returncode=process.exit_code,
-                        exception_info="command deadline exceeded" if process.timed_out else "",
-                    )
-                    inner._check_finished(result)
+                    transaction = checkpoint.action(active_scratch, deadline) if guarded else nullcontext({})
+                    with transaction as result:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise CoreDeadline("command deadline exhausted during preparation")
+                        process = run_process(
+                            self.command_argv(argv),
+                            cwd=str(workspace),
+                            timeout=min(limit, remaining),
+                            env=inner.config.env,
+                            max_output=64 * 1024 * 1024,
+                        )
+                        result.update(
+                            output=process.output,
+                            returncode=process.exit_code,
+                            exception_info="command deadline exceeded" if process.timed_out else "",
+                        )
+                        if process.output_limit_exceeded:
+                            result.update(output_limit_exceeded=True, exception_info="output limit exceeded")
+                            record["output_limit_exceeded"] = True
+                    if guarded and (result["returncode"] != 0 or result["exception_info"]):
+                        record["rolled_back"] = True
+                        result["output"] += "\nFailed action rolled back, including task scratch files."
                     record.update(
                         returncode=result.get("returncode"),
                         exception_info=result.get("exception_info"),
                     )
+                    inner._check_finished(result)
                     return result
                 except BaseException as exc:
                     record["exception"] = type(exc).__name__

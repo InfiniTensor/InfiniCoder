@@ -167,7 +167,11 @@ class InfiniLMTextModel:
                 else "http_error"
             )
             raise ProviderError(status, category) from None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            # The client can time out before the relay returns its HTTP 504.
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            if isinstance(cause, TimeoutError):
+                raise ProviderError(None, "request_timeout") from None
             raise ProviderError(None, "transport_or_response_error") from None
         return Completion(data)
 

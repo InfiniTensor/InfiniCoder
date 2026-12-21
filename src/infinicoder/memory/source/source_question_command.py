@@ -43,11 +43,21 @@ def question_file(path, scratch):
             raise ValueError("regular question file at most8192 bytes required")
         raw = stream.read(8193)
         after = os.fstat(stream.fileno())
+        current = file.lstat()
+        if not stat.S_ISREG(current.st_mode):
+            raise ValueError("question path no longer names a regular file")
+        if os.name == "nt":
+            # Compare handle metadata with handle metadata on Windows. Keep the
+            # first handle alive while checking what the path now refers to.
+            with file.open("rb") as reopened:
+                current = os.fstat(reopened.fileno())
+                if file.is_symlink() or raw != reopened.read(8193):
+                    raise ValueError("question file changed during reading")
     identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
     if (
-        len(raw) > 8192
+        len(raw) != before.st_size
         or identity(before) != identity(after)
-        or identity(after) != identity(file.lstat())
+        or identity(after) != identity(current)
     ):
         raise ValueError("question file changed during reading")
     return raw.decode("utf8")

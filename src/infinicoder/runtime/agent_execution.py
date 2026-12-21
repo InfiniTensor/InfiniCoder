@@ -5,7 +5,7 @@ They own sandbox setup, physical-request accounting and independent acceptance.
 """
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from contextlib import contextmanager
 import hashlib
@@ -20,8 +20,26 @@ from infinicoder.planning.task_contract import TaskSpec, validate_task_spec
 NATIVE_CORE = "native_infinilm_v1"
 
 
+class CoreDeadline(KeyboardInterrupt):
+    """Exhausted Native coding budget. Never retry against the final-check reserve."""
+
+
 class UnsupportedCore(ValueError):
     """The selected core cannot preserve the requested execution contract."""
+
+
+def validate_observation_path(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\\" in value
+        or ":" in value
+        or "\0" in value
+        or PurePosixPath(value).is_absolute()
+        or ".." in PurePosixPath(value).parts
+        or str(PurePosixPath(value)) != value
+    ):
+        raise ValueError("normalized workspace-relative observation paths required")
 
 
 @dataclass(frozen=True)
@@ -186,20 +204,8 @@ class CallerPublicOperation:
             self.observed_paths
         ):
             raise ValueError("distinct caller-observed paths required")
-        from pathlib import PurePosixPath
-
         for value in self.observed_paths:
-            if (
-                not isinstance(value, str)
-                or not value
-                or "\\" in value
-                or ":" in value
-                or "\0" in value
-                or PurePosixPath(value).is_absolute()
-                or ".." in PurePosixPath(value).parts
-                or str(PurePosixPath(value)) != value
-            ):
-                raise ValueError("normalized workspace-relative observation paths required")
+            validate_observation_path(value)
         if not isinstance(self.side_effects, tuple) or any(
             not isinstance(x, str) for x in self.side_effects
         ):
@@ -301,6 +307,28 @@ class PublicTaskContext:
 
 
 @dataclass(frozen=True)
+class NativeLoopPolicy:
+    """Independent controls for the plain loop. Transport limits always apply."""
+
+    compact_history: bool = True
+    normalize_listings: bool = False
+    detect_stalls: bool = True
+    review_edits: bool = True
+    verify_behavior: bool = True
+
+    @classmethod
+    def baseline(cls):
+        return cls(
+            compact_history=False, detect_stalls=False, review_edits=False, verify_behavior=False
+        )
+
+    def __post_init__(self):
+        for name, enabled in vars(self).items():
+            if type(enabled) is not bool:
+                raise TypeError(f"{name} must be boolean")
+
+
+@dataclass(frozen=True)
 class CoreRequest:
     spec: TaskSpec
     workspace: Path
@@ -317,6 +345,10 @@ class CoreRequest:
     planning_adapter: Any = None
     candidate_search: Any = None
     implementation_proposal: Any = None
+    analogy_repair: Any = None
+    delivery_path: str | None = None
+    draft_factory: Any = None
+    loop_policy: NativeLoopPolicy = NativeLoopPolicy()
 
 
 @dataclass(frozen=True)
@@ -339,9 +371,43 @@ class CoreOutcome:
 
 def validate_native_request(request):
     validate_task_spec(request.spec)
+    if not isinstance(request.loop_policy, NativeLoopPolicy):
+        raise TypeError("NativeLoopPolicy required")
     if request.resume or request.pause_required:
         raise UnsupportedCore("native core is one-shot; use Runtime for pause/resume")
     spec = request.spec
+    if request.draft_factory is not None and (
+        request.delivery_path is None or not callable(request.draft_factory)
+    ):
+        raise UnsupportedCore("a draft factory requires a delivery path")
+    if request.delivery_path is not None:
+        from infinicoder.execution.native_delivery import source_bytes
+        from infinicoder.execution.native_sandbox import NativeSandboxExecution
+
+        if (
+            not isinstance(request.execution_adapter, NativeSandboxExecution)
+            or spec.allowed_paths
+            or request.draft_factory is None
+            and (
+                request.context_adapter is not None
+                or request.planning_adapter is not None
+                or request.analogy_repair is not None
+                or hasattr(request.acceptance_adapter, "workspace")
+            )
+            or any(path != request.delivery_path for path in spec.required_artifacts)
+            or any(
+                item is not None
+                for item in (
+                    request.implementation_proposal,
+                    request.candidate_search,
+                    request.repair_adapter,
+                )
+            )
+            or request.analogy_repair is not None
+            and getattr(request.analogy_repair, "path", None) != request.delivery_path
+        ):
+            raise UnsupportedCore("single-file delivery requires a compatible Native sandbox")
+        source_bytes(request.workspace, request.delivery_path)
     if (
         spec.milestones
         or spec.amendments
@@ -400,6 +466,12 @@ def validate_native_request(request):
             )
         adapter.validate(request)
 
+    if request.analogy_repair is not None:
+        from infinicoder.search.analogy_repair import AnalogyRepair
+
+        if type(request.analogy_repair) is not AnalogyRepair:
+            raise UnsupportedCore("explicit source analogy policy required")
+        request.analogy_repair.validate(request)
     if request.implementation_proposal is not None:
         from infinicoder.runtime.implementation_proposal import ImplementationProposal
 
@@ -469,8 +541,13 @@ def validate_runtime_request(request, runtime):
         "planning_adapter",
         "candidate_search",
         "implementation_proposal",
+        "analogy_repair",
+        "delivery_path",
+        "draft_factory",
     )
-    if any(getattr(request, name) is not None for name in native):
+    if request.loop_policy != NativeLoopPolicy() or any(
+        getattr(request, name) is not None for name in native
+    ):
         raise UnsupportedCore(
             "Runtime cannot silently ignore Native adapters;use the caller Runtime client,executor and verifier"
         )
