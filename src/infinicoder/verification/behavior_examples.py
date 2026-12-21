@@ -34,6 +34,11 @@ def input_lists(value):
 
 module = importlib.import_module(sys.argv[1])
 fn = getattr(module, sys.argv[2])
+# The public examples form one ordered scenario. Hold strong references for
+# its entire lifetime so later calls cannot mutate or recycle earlier values.
+frozen = []
+references = []
+owned = []
 for case in json.loads(sys.argv[3]):
     if getattr(module, sys.argv[2], None) is not fn:
         print(json.dumps(dict(unavailable='endpoint_rebound')))
@@ -44,11 +49,10 @@ for case in json.loads(sys.argv[3]):
     # Retain the original roots even if an argument becomes an iterator.
     inputs = [*args, *kwargs.values()]
     if 'mutated' in expected:
-        references = []
-        before = snapshot(inputs, references)
+        frozen.append((inputs, snapshot(inputs, references)))
     if 'aliases_input' in expected:
         # Hold references even if the call removes a nested list from its parent.
-        originals = [item for arg in inputs for item in input_lists(arg)]
+        owned.extend(item for arg in inputs for item in input_lists(arg))
     slots = case.get('iterator', [])
     for i in slots if isinstance(slots, list) else [slots]:
         container = kwargs if isinstance(i, str) else args
@@ -73,19 +77,26 @@ for case in json.loads(sys.argv[3]):
             if metric == 'expect':
                 row[metric] = value
             elif metric == 'length':
-                row[metric] = len(value) if hasattr(value, '__len__') else sum(1 for _ in value)
+                try:
+                    row[metric] = len(value) if hasattr(value, '__len__') else sum(1 for _ in value)
+                except TypeError:
+                    row[metric] = None
+            elif metric == 'list_result':
+                row[metric] = isinstance(value, list)
             elif metric == 'reads':
                 row[metric] = initial - operator.length_hint(stream)
             elif metric == 'mutated':
-                row[metric] = before != snapshot(inputs, [])
+                row[metric] = any(before != snapshot(roots, []) for roots, before in frozen)
             elif metric == 'aliases_input':
-                row[metric] = any(value is a for a in originals) or any(
-                    value is a for arg in inputs for a in input_lists(arg)
-                )
+                owned.extend(item for arg in inputs for item in input_lists(arg))
+                row[metric] = any(value is obj for obj in owned)
+                owned.append(value)
         # Compare before JSON can coerce tuples to lists or change mapping keys.
         failures = [key for key, wanted in expected.items() if not bool(row[key] == wanted)]
         assertion_failed = 'expect' in failures
         matched = not failures
+        if row.get('list_result') is True:
+            del row['list_result']
     actual = {} if matched else row
     try:
         text = json.dumps(actual, allow_nan=False)

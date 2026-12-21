@@ -47,7 +47,10 @@ class BehaviorTarget:
             return False
         if current is None or tuple(current.parameters)[:len(names)] != names:
             return True
-        # Both positional and named calls must work, including on a new API.
+        if self.preserve_signature:
+            # The original parameter kinds define which call forms are legal.
+            return False
+        # A newly declared API must support both positional and named calls.
         try:
             current.bind(*names)
             current.bind(**dict.fromkeys(names))

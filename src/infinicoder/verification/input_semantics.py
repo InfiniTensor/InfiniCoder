@@ -24,8 +24,9 @@ _DOMAIN = re.compile(
 )
 
 
-_NEW_LIST = re.compile(
-    r"(?:(?:the function|it) )?(?:must )?returns? a new list"
+_LIST_RESULT = re.compile(
+    r"(?:(?:the function|it) )?(?:must )?returns? a (?:(new|fresh) )?"
+    r"(?:(?:sorted|result|ordered|output) )?list"
     r"(?:(?:, | (?:containing|with|of|that|which|holding|consisting|including|sorted|in|"
     r"without|rather than|instead of)\b)(?!.*\b(?:if|when|unless|except|otherwise|but)\b).*)?", re.I,
 )
@@ -47,6 +48,7 @@ class InputContract:
     """Compile normalized declarations once, then bind them to the actual public API."""
 
     immutable: bool = False
+    list_result: bool = False
     new_list: bool = False
     stream: bool = False
     sizes: set[str] = field(default_factory=set)
@@ -64,8 +66,9 @@ class InputContract:
                 return True
             # The second half has the same contract as a standalone return clause.
             clause = stream[1]
-        if _NEW_LIST.fullmatch(clause):
-            self.new_list = True
+        if result := _LIST_RESULT.fullmatch(clause):
+            self.list_result = True
+            self.new_list |= bool(result[1])
             # Descriptive tails outside our grammar can inform advice only.
         if count := _COUNT.fullmatch(clause):
             self.counts.add(tuple(re.sub(r"\s+", "", v) for v in count.groups()))
@@ -76,17 +79,22 @@ class InputContract:
         if zero := _ZERO.fullmatch(clause):
             self.zero_reads.add(zero[1])
             return True
-        return bool(_DESCRIPTION.fullmatch(clause) or _DOMAIN.fullmatch(clause))
+        if _DESCRIPTION.fullmatch(clause):
+            # An unsupported modifier must not silently discard an ownership rule.
+            return bool(result) or not re.search(r"\b(?:new|fresh)\b.*\blist\b", clause, re.I)
+        return bool(_DOMAIN.fullmatch(clause))
 
     def bind(self, parameters, cases, origins, omissions, *, allow_stream):
+        self._add_stream_cases(parameters, cases, origins, omissions, allow_stream)
         for case in cases:
-            inputs = [*case["args"], *case.get("kwargs", {}).values()]
-            if any(isinstance(a, (list, dict)) for a in inputs):
-                if self.immutable:
-                    case["mutated"] = False
-                if self.new_list and isinstance(case["expect"], list):
-                    case["aliases_input"] = False
+            if self.immutable:
+                case["mutated"] = False
+            if self.list_result:
+                case["list_result"] = True
+            if self.new_list:
+                case["aliases_input"] = False
 
+    def _add_stream_cases(self, parameters, cases, origins, omissions, allow_stream):
         if not (self.stream or self.sizes or self.zero_reads or self.counts):
             return
         names, minimum = parameters

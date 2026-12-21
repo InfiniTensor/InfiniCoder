@@ -181,6 +181,11 @@ class BehaviorReviewTests(unittest.TestCase):
         ])
         self.source.write_text("def size(n): return n\n")
         self.assertFalse(review.target.signature_changed(self.root))
+        self.api.write_text("DEFAULT = 1\ndef size(items=DEFAULT): return items\n")
+        review = self.review("Fix layout.size(items). Preserve signatures.")
+        self.assertFalse(review.target.signature_changed(self.root))
+        self.api.write_text("DEFAULT = 2\ndef size(items=DEFAULT): return items\n")
+        self.assertTrue(review.target.signature_changed(self.root))
 
     def test_positional_examples_cannot_authorize_renaming_a_public_parameter(self):
         before = self.source.read_bytes()
@@ -811,7 +816,9 @@ class BehaviorReviewTests(unittest.TestCase):
         combined = task.replace("and returns the first", "and returns a new list. Return the first")
         declared = self.review(combined + "\nassert layout.size([1], 1) == [1]")
         self.assertFalse(declared.omissions)
-        self.assertIs(declared.cases[0]["aliases_input"], False)
+        for case in declared.cases:
+            self.assertIs(case["aliases_input"], False)
+            self.assertIs(case["list_result"], True)
         self.assertIn("single-pass", review.observe(2, submitting=True))
         self.source.write_text("def size(items, limit): return list(items)[:limit]\n")
         self.assertIn("reads", review.observe(4, submitting=True))
@@ -835,6 +842,9 @@ class BehaviorReviewTests(unittest.TestCase):
         self.assertIn("failed twice", review.observe(2, submitting=True))
         actual = next(e["actual"] for e in review.events if e["status"] == "mismatch")
         self.assertEqual(actual, dict(expect=[1, 2], mutated=True, aliases_input=True))
+        repeated = self.review(task + "\nassert layout.size([2,1]) == [1,2]")
+        self.source.write_text("cache = {}\ndef size(values): return cache.setdefault(tuple(values), sorted(values))\n")
+        self.assertIn("aliases_input", repeated.observe(3, submitting=True))
         nested = self.review(task.replace("size([2,1])", "size({'x':[1,2]})"))
         self.source.write_text("def size(values): values['x'] = list(values['x']); return values['x']\n")
         nested.observe(2, submitting=True)

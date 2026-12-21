@@ -201,7 +201,10 @@ def _stable_function(tree, qualname):
     if len(selected) != 1:
         return None
     function = selected[0]
+    return function if _unique_binding(tree, qualname, function) else None
 
+
+def _unique_binding(tree, qualname, definition):
     # Reassignments/conditional definitions of the function's global binding
     # invalidate the otherwise simple-looking forwarding declaration.
     class Rebindings(ast.NodeVisitor):
@@ -228,17 +231,41 @@ def _stable_function(tree, qualname):
 
     check = Rebindings()
     for node in tree.body:
-        if node is not function:
+        if node is not definition:
             check.visit(node)
-    if check.rebound:
-        return None
-    return function
+    return not check.rebound
+
+
+def _default_key(tree, function, value):
+    """Only literal defaults and unambiguous module constants can be frozen."""
+    if value is None:
+        return Parameter.empty
+    if isinstance(value, ast.Name):
+        for stmt in tree.body:
+            if stmt is function:
+                break
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                target = stmt.target
+            else:
+                continue
+            if isinstance(target, ast.Name) and target.id == value.id and _unique_binding(tree, value.id, stmt):
+                # A unique binding does not preclude mutating its contents.
+                if any(isinstance(n, (ast.List, ast.Dict, ast.Set, ast.Call)) for n in ast.walk(stmt.value)):
+                    raise ValueError("mutable default binding")
+                value = stmt.value
+                break
+    # Never evaluate code or compare two unresolved default expressions by name.
+    ast.literal_eval(value)
+    return ast.dump(value)
 
 
 def public_signature(chain, read):
     """Skip re-exports, then freeze the first callable without evaluating defaults."""
     for path, name, _ in chain:
-        node = _stable_function(ast.parse(read(path)), name)
+        tree = ast.parse(read(path))
+        node = _stable_function(tree, name)
         if node is None:
             continue
         args = node.args
@@ -254,10 +281,13 @@ def public_signature(chain, read):
             + [Parameter.POSITIONAL_OR_KEYWORD] * len(args.args)
             + [Parameter.KEYWORD_ONLY] * len(args.kwonlyargs)
         )
-        parameters = [
-            Parameter(key, kind, default=Parameter.empty if value is None else ast.dump(value))
-            for key, kind, value in zip(names, kinds, defaults + args.kw_defaults)
-        ]
+        try:
+            parameters = [
+                Parameter(key, kind, default=_default_key(tree, node, value))
+                for key, kind, value in zip(names, kinds, defaults + args.kw_defaults)
+            ]
+        except (ValueError, TypeError, RecursionError):
+            return None
         if args.kwarg:
             parameters.append(Parameter(args.kwarg.arg, Parameter.VAR_KEYWORD))
         return Signature(parameters)
