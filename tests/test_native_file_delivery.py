@@ -407,6 +407,8 @@ class DeliveryTests(unittest.TestCase):
             (self.workspace / "current").symlink_to("data/v1", target_is_directory=True)
             (self.workspace / "state.sqlite").write_bytes(b"different input")
             (self.workspace / "config").symlink_to("current/../state.sqlite")
+            (self.workspace / "primary").symlink_to("current/../../state.sqlite")
+            (self.workspace / "latest").hardlink_to(business)
         delivery = FileDelivery(
             self.delivery.request, self.workspace.parent / "second", time.monotonic() + 30
         )
@@ -417,6 +419,10 @@ class DeliveryTests(unittest.TestCase):
             self.assertFalse((request.workspace / ".git").exists())
             if sys.platform == "linux":
                 self.assertEqual((request.workspace / "config").read_bytes(), business.read_bytes())
+                self.assertEqual((request.workspace / "primary").read_bytes(), b"different input")
+                latest = request.workspace / "latest"
+                self.assertTrue(latest.samefile(request.workspace / "config"))
+                self.assertFalse(latest.samefile(business))
             self.assertEqual(
                 (request.workspace / "data/state.sqlite").read_bytes(), business.read_bytes()
             )

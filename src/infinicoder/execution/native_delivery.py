@@ -9,7 +9,7 @@ import stat
 from tempfile import TemporaryDirectory
 import time
 
-from infinicoder.execution.workspace_tools import Workspace, sha256
+from infinicoder.execution.workspace_tools import Workspace, sha256, tree_copier
 from infinicoder.runtime.agent_execution import (
     CoreDeadline,
     FinalAcceptance,
@@ -87,27 +87,7 @@ class EditCheckpoint:
             check_time()
             return ()
 
-        copies = {}
-
-        def copy(source, destination):
-            check_time()
-            path = Path(source)
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                raise UnsupportedCore("transaction requires regular files")
-            if info.st_nlink > 1:
-                key = info.st_dev, info.st_ino
-                if key in copies:
-                    # Never link a backup to the live draft.
-                    os.link(copies[key], destination)
-                    return
-                copies[key] = destination
-            with path.open("rb") as src, open(destination, "xb") as dst:
-                while chunk := src.read(1024 * 1024):
-                    check_time()
-                    dst.write(chunk)
-            shutil.copystat(source, destination)
-
+        copy = tree_copier(check_time)
         with ExitStack() as stack:
             backups = []
             for root in (self.root, Path(scratch)):

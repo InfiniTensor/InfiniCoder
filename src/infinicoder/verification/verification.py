@@ -181,8 +181,17 @@ def outcome_acceptable(summary):
 def snapshot_link(root, path):
     """Preserve the kernel's component order. Only rebase an absolute internal link."""
     raw = os.readlink(path)
-    if not Path(os.path.abspath(path.parent / raw)).is_relative_to(root):
-        raise ValueError("Workspace link traverses outside source scope: " + str(path.relative_to(root)))
+    # Resolve each prefix before processing the next '..'. Lexical normalization
+    # loses the depth contributed by a directory symlink.
+    target = Path(raw)
+    if target.is_absolute() and not target.is_relative_to(root):
+        raise ValueError("Workspace link leaves verification scope: " + str(path.relative_to(root)))
+    current = root if target.is_absolute() else path.parent
+    parts = target.relative_to(root).parts if target.is_absolute() else target.parts
+    for part in parts:
+        current = (current / part).resolve()
+        if not current.is_relative_to(root):
+            raise ValueError("Workspace link traverses outside source scope: " + str(path.relative_to(root)))
     if not os.path.isabs(raw):
         return raw
     # Keep any '..' following a link in the target. relpath on the whole
@@ -195,6 +204,8 @@ class Snapshot:
     """Frozen file-set copy of a workspace for isolated verification."""
 
     def __init__(self, workspace_root, snapshot_dir, excluded_paths=()):
+        from infinicoder.execution.workspace_tools import tree_copier
+
         self.source = Path(workspace_root).resolve()
         self.dir = Path(snapshot_dir)
         if self.dir.resolve().is_relative_to(self.source.resolve()):
@@ -251,7 +262,10 @@ class Snapshot:
         if self.dir.exists():
             shutil.rmtree(self.dir, ignore_errors=True)
         self.dir.mkdir(parents=True)
-        shutil.copytree(self.source, self.dir, ignore=ignored, dirs_exist_ok=True, symlinks=True)
+        shutil.copytree(
+            self.source, self.dir, ignore=ignored, dirs_exist_ok=True,
+            symlinks=True, copy_function=tree_copier(),
+        )
         for relative, (raw, _, is_directory, _) in links.items():
             p = self.dir / relative
             if not p.is_symlink():

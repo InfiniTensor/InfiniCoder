@@ -8,7 +8,9 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -16,6 +18,34 @@ import time
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def tree_copier(check_time=None):
+    """Share file identities only among destinations of one logical checkout."""
+    copies = {}
+
+    def copy(source, destination):
+        if check_time:
+            check_time()
+        info = os.lstat(source)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("checkout requires regular files")
+        if info.st_nlink > 1:
+            key = info.st_dev, info.st_ino
+            if key in copies:
+                os.link(copies[key], destination)
+                return destination
+            copies[key] = destination
+        if not check_time:
+            return shutil.copy2(source, destination)
+        with open(source, "rb") as src, open(destination, "xb") as dst:
+            while chunk := src.read(1024 * 1024):
+                check_time()
+                dst.write(chunk)
+        shutil.copystat(source, destination)
+        return destination
+
+    return copy
 
 
 def clean_environment(extra=None):
@@ -417,6 +447,7 @@ class Workspace:
         ignored = set() if include_generated else {".git", ".infinicoder", "__pycache__", ".pytest_cache"}
         excluded = tuple(p.rstrip("/") for p in excluded_paths)
         hashes = []
+        identities = {}
 
         def record(path, value):
             rel = path.relative_to(self.root).as_posix()
@@ -476,6 +507,14 @@ class Workspace:
                     for chunk in iter(lambda: f.read(1024 * 1024), b""):
                         check_time()
                         h.update(chunk)
-                record(path, h.hexdigest())
+                value = h.hexdigest()
+                if modes:
+                    info = path.stat()
+                    if info.st_nlink > 1:
+                        # Traversal is sorted. The first relative path is portable
+                        # across independent checkouts, unlike a device/inode pair.
+                        first = identities.setdefault((info.st_dev, info.st_ino), rel)
+                        value = f"hardlink:{info.st_nlink}:{first}:{value}"
+                record(path, value)
         check_time()
         return sha256("\n".join(hashes).encode())
