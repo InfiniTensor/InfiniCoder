@@ -837,6 +837,10 @@ class BehaviorReviewTests(unittest.TestCase):
             "Fix layout.size. Preserve interfaces.\n- Please return a new list.\n- **No input mutation.**\n"
             "assert layout.size([2,1]) == [1,2]"
         )
+        for phrase in ("Do not modify inputs.", "Keep inputs unchanged.", "Do not change arguments."):
+            contract = self.review(task.replace("No input mutation.", phrase))
+            self.assertFalse(contract.omissions)
+            self.assertIs(contract.cases[0]["mutated"], False)
         review = self.review(task)
         self.source.write_text("def size(values): values.sort(); return values\n")
         self.assertIn("failed twice", review.observe(2, submitting=True))

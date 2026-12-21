@@ -86,10 +86,19 @@ class EditReviewTests(unittest.TestCase):
             self.assertFalse(review.permits_repair("client.py"), clause)
             self.assertIsNotNone(review.review(overwrite("client.py"), 1, can_retry=True), clause)
 
-        for clause in ("Keep input/output format unchanged.", "Only change the return value.", "Keep Python 3.11 compatibility.",
-                       "Only edit client.py; preserve public interfaces."):
+        for clause in ("Keep input/output format unchanged.", "Only change the return value.",
+                       "Only change formatting.", "Only change whitespace.",
+                       "Keep Python 3.11 compatibility.", "Only edit client.py; preserve public interfaces."):
             rule = self.reviewer(clause)
             self.assertIsNone(rule.review(overwrite("client.py"), 1, can_retry=True), clause)
+        for path in ("./inputs", "`inputs`"):
+            rule = self.reviewer(f"Do not modify {path}.")
+            self.assertFalse(rule.permits_repair("inputs"))
+            self.assertFalse(rule.contract.inputs.immutable)
+        (self.root / "inputs").touch()
+        rule = self.reviewer("Do not modify inputs.")
+        self.assertFalse(rule.permits_repair("inputs"))
+        self.assertIn("unverified_instruction", rule.contract.omissions)
         rule = self.reviewer("Fix client.total. **Constraints:** Do not edit service/**.")
         self.assertFalse(rule.permits_repair("service/impl.py"))
         self.assertTrue(rule.permits_repair("service_old/impl.py"))

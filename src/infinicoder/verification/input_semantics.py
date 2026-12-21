@@ -15,7 +15,11 @@ _DESCRIPTION = re.compile(
     r"(?: (?:containing|of|with) (?:the )?(?:input )?(?:items|elements|values|keys|dictionary|list)){0,2}",
     re.I,
 )
-_IMMUTABLE = re.compile(r"do not mutate (?:arguments|inputs)|no (?:input )?mutation", re.I)
+_IMMUTABLE = re.compile(
+    r"(?:(?:do not|don't|never) (?:mutate|modify|change|alter) (?:the )?(?:arguments?|inputs?)"
+    r"|keep (?:the )?(?:arguments?|inputs?) (?:unchanged|read-only)"
+    r"|no (?:input )?mutation)", re.I,
+)
 
 
 _DOMAIN = re.compile(

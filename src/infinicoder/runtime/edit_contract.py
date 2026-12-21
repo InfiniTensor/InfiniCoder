@@ -165,9 +165,19 @@ class EditContract:
                 return True
             self.ambiguous_scope = True
             return False
-        allow, deny = _ONLY.fullmatch(clause), _DENY.fullmatch(clause)
+        # Match complete behavioral declarations before interpreting a noun
+        # as a path. Quoted names and explicit paths do not match this grammar.
+        deny = _DENY.fullmatch(clause)
+        if self.inputs.declare(clause):
+            if deny and (workspace / deny[1]).is_file():
+                # Both interpretations are possible. Protect the existing file
+                # but do not use an ambiguous instruction to take over an edit.
+                self.protected.add(deny[1])
+                return False
+            return True
+        allow = _ONLY.fullmatch(clause)
         if not (allow or deny):
-            return self.inputs.declare(clause)
+            return False
         literal = allow[2] if allow else deny[1]
         if deny and literal.lower() in ("tests", "the tests"):
             self.protect_tests = True
@@ -204,6 +214,11 @@ class EditContract:
         except OSError:
             self.ambiguous_scope = True
             return False
+        # A bare word can describe a property of the change. Keep explicit
+        # filenames and existing entries authoritative, even without a suffix.
+        bare = not function and not known_file and literal == name and name.isalpha()
+        if bare and name.casefold() in {"formatting", "whitespace"}:
+            return False
         if qualified and not known_file:
             # Unknown qualified names cannot grant automatic edits. A known
             # module still bounds ordinary suggestions to the containing file.
@@ -216,8 +231,8 @@ class EditContract:
             return False
         if deny:
             self.protected.add(name)
-            return True
+            return not bare
         if self._allow([name], function):
-            return True
+            return not bare
         self.ambiguous_scope = True
         return False
