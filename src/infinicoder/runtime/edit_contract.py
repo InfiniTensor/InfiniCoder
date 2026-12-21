@@ -20,8 +20,12 @@ _PATH = re.compile(rf"""([`'"]?)((?:\./|/workspace/)?{_FILE})\1""")
 _ONLY = re.compile(
     r"(?:only (?:edit|modify|change)|(?:edit|modify|change) only|allowed scope:\s*([\w.]+) in)\s+(.+)", re.I
 )
-_DENY = re.compile(r"(?:(?:do not|don't|never) (?:edit|modify|change)|keep)\s+(.+?)"
-                   r"(?:\s+(?:unchanged|read-only))?", re.I)
+_DENY = re.compile(
+    r"((?:do not|don't|never) (?:edit|modify|change)|keep)\s+(.+?)"
+    r"(\s+(?:unchanged|read-only))?", re.I,
+)
+_COORDINATOR = re.compile(r"\s*,\s*(?:and\s+)?|\s+and\s+", re.I)
+_NAMED_INTERFACE = re.compile(r"(?:[\w/-]+[ \t]+)+(?:interfaces?|signatures?|api)", re.I)
 _PRESERVE = re.compile(
     r"(?:(?:keep|preserve|do not (?:modify|change|alter))[ \t]+"
     r"(?:(?:the|existing|original|public|function|method)[ \t]+)*"
@@ -165,24 +169,42 @@ class EditContract:
                 return True
             self.ambiguous_scope = True
             return False
-        # Match complete behavioral declarations before interpreting a noun
-        # as a path. Quoted names and explicit paths do not match this grammar.
-        deny = _DENY.fullmatch(clause)
-        if self.inputs.declare(clause):
-            if deny and (workspace / deny[1]).is_file():
-                # Both interpretations are possible. Protect the existing file
-                # but do not use an ambiguous instruction to take over an edit.
-                self.protected.add(deny[1])
-                return False
-            return True
         allow = _ONLY.fullmatch(clause)
-        if not (allow or deny):
-            return False
-        literal = allow[2] if allow else deny[1]
-        if deny and literal.lower() in ("tests", "the tests"):
+        if allow:
+            # Never turn a list of restrictions into a broader write grant.
+            return self._scope_operand(allow[2], workspace, False, allow[1])
+        deny = _DENY.fullmatch(clause)
+        if not deny:
+            return self.inputs.declare(clause)
+
+        # A shared verb can govern objects of different kinds. Compile every
+        # object, even when another one cannot authorize automatic repair.
+        verb, subjects, suffix = deny.groups(default="")
+        complete = True
+        for subject in _COORDINATOR.split(subjects):
+            if not self._protect(subject, f"{verb} {subject}{suffix}", workspace):
+                complete = False
+        return complete
+
+    def _protect(self, literal, clause, workspace):
+        if literal.lower() in ("tests", "the tests"):
             self.protect_tests = True
             return True
-        return self._scope_operand(literal, workspace, deny is not None, allow[1] if allow else None)
+        if self.inputs.declare(clause):
+            if (workspace / literal).is_file():
+                # Preserve both interpretations of an existing input name.
+                self.protected.add(literal)
+                return False
+            return True
+        if _PRESERVE.fullmatch(clause):
+            self.preserve_interfaces = True
+            return True
+        if _NAMED_INTERFACE.fullmatch(literal):
+            # A descriptive interface name is a hint, not a resolved symbol.
+            # Keep ordinary edits available but withhold automatic repair.
+            self.preserve_interfaces = True
+            return False
+        return self._scope_operand(literal, workspace, True, None)
 
     def _scope_operand(self, literal, workspace, deny, function):
         """Classify one operand, keeping unsupported patterns distinct from prose."""

@@ -103,6 +103,30 @@ class EditReviewTests(unittest.TestCase):
         self.assertFalse(rule.permits_repair("service/impl.py"))
         self.assertTrue(rule.permits_repair("service_old/impl.py"))
 
+    def test_independent_restrictions_share_one_scope(self):
+        for clause in (
+            "Keep client.py and the service/bridge adapter interfaces unchanged.",
+            "Keep the service/bridge adapter interfaces and `client.py` unchanged.",
+            "Keep client.py unchanged. Keep the service/bridge adapter interfaces unchanged.",
+        ):
+            with self.subTest(clause=clause):
+                rule = self.reviewer(clause)
+                self.assertTrue(rule.preserve_interfaces)
+                self.assertIn("unverified_instruction", rule.contract.omissions)
+                self.assertEqual(rule.review(overwrite("client.py"), 1, can_retry=True).reason, "protected_file")
+                for path in ("service/impl.py", "diagnostic.py"):
+                    self.assertIsNone(rule.review(overwrite(path), 2, can_retry=True))
+
+        rule = self.reviewer("Do not modify inputs, tests, client.py and assets/**. Only edit service/impl.py.")
+        self.assertTrue(rule.contract.inputs.immutable)
+        self.assertTrue(all(rule.contract.protects(p) for p in ("client.py", "tests/a.py", "assets/a.css")))
+        self.assertTrue(rule.permits_repair("service/impl.py"))
+        self.assertFalse(rule.permits_repair("other.py"))
+        for clause in ("Only edit client.py and service/impl.py.", "Keep client.py and src/*/api.py unchanged."):
+            rule = self.reviewer(clause)
+            self.assertTrue(rule.ambiguous_scope, clause)
+            self.assertFalse(rule.permits_repair("other.py"))
+
     def test_scope_distinguishes_project_edits_scratch_and_requested_artifacts(self):
         rule = self.reviewer("Only edit service/impl.py.", required_artifacts=["result.json"])
         for path in ("service/impl.py", "/tmp/check.py", "result.json"):
